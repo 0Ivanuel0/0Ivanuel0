@@ -1,0 +1,571 @@
+name: Update contribution pinball
+
+on:
+  push:
+    paths:
+      - '.github/workflows/pinball.yml'
+  workflow_dispatch:
+  schedule:
+    - cron: '24 4 * * *'
+
+permissions:
+  contents: write
+
+concurrency:
+  group: pinball-output
+  cancel-in-progress: false
+
+jobs:
+  render:
+    if: github.ref_name == github.event.repository.default_branch
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Check out profile repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Render contribution pinball
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GITHUB_USER: ${{ github.repository_owner }}
+        run: |
+          source_dir=$(mktemp -d)
+          trap 'rm -f -- "$source_dir"/*.mjs; rmdir -- "$source_dir"' EXIT
+          cat > "$source_dir/generate-pinball.mjs" <<'PINBALL_GENERATE_PINBALL'
+          import { mkdir, writeFile } from "node:fs/promises";
+          import { fetchCalendar } from "./github-calendar.mjs";
+          import { createReplay } from "./pinball-replay.mjs";
+          import { renderPinball } from "./render-pinball.mjs";
+
+          try {
+            const days = await fetchCalendar(process.env.GITHUB_USER, process.env.GH_TOKEN);
+            const replay = createReplay(days);
+            await mkdir("assets", { recursive: true });
+            await writeFile("assets/contribution-pinball.svg", renderPinball(replay), "utf8");
+            console.log(`Rendered ${days.length} calendar days and ${replay.balls.length} balls.`);
+          } catch (error) {
+            console.error(error.message);
+            process.exitCode = 1;
+          }
+          PINBALL_GENERATE_PINBALL
+          cat > "$source_dir/github-calendar.mjs" <<'PINBALL_GITHUB_CALENDAR'
+          const levels = new Set([
+            "NONE",
+            "FIRST_QUARTILE",
+            "SECOND_QUARTILE",
+            "THIRD_QUARTILE",
+            "FOURTH_QUARTILE",
+          ]);
+
+          const query = `
+            query ProfileCalendar($login: String!) {
+              user(login: $login) {
+                contributionsCollection {
+                  contributionCalendar {
+                    weeks {
+                      contributionDays {
+                        date
+                        weekday
+                        contributionCount
+                        contributionLevel
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          `;
+
+          export async function fetchCalendar(user, token) {
+            const login = user?.trim();
+            const apiToken = token?.trim();
+            if (!login) throw new Error("Set GITHUB_USER to the profile's GitHub username.");
+            if (!apiToken) throw new Error("Set GH_TOKEN to an authenticated GitHub API token.");
+
+            let response;
+            try {
+              response = await fetch("https://api.github.com/graphql", {
+                method: "POST",
+                headers: {
+                  Accept: "application/vnd.github+json",
+                  Authorization: `Bearer ${apiToken}`,
+                  "Content-Type": "application/json",
+                  "User-Agent": "contribution-pinball",
+                },
+                body: JSON.stringify({ query, variables: { login } }),
+                signal: AbortSignal.timeout(15_000),
+              });
+            } catch (error) {
+              const reason = error?.name === "TimeoutError" ? "the request timed out" : "the request failed";
+              throw new Error(`Could not reach the GitHub GraphQL API: ${reason}.`);
+            }
+            if (!response.ok) {
+              throw new Error(`GitHub GraphQL returned HTTP ${response.status}.`);
+            }
+
+            const result = await response.json().catch(() => {
+              throw new Error("GitHub GraphQL returned invalid JSON.");
+            });
+            if (Array.isArray(result?.errors) && result.errors.length) {
+              const details = result.errors
+                .map(error => String(error?.message || "Unknown error").replaceAll(apiToken, "[redacted]"))
+                .join("; ");
+              throw new Error(`GitHub GraphQL: ${details}`);
+            }
+
+            const weeks = result?.data?.user?.contributionsCollection?.contributionCalendar?.weeks;
+            if (!Array.isArray(weeks)) throw new Error("GitHub GraphQL did not return a user calendar.");
+
+            return weeks.flatMap((entry, week) => {
+              if (!Array.isArray(entry?.contributionDays)) {
+                throw new Error("GitHub GraphQL returned an invalid calendar week.");
+              }
+              return entry.contributionDays.map(day => {
+                const { date, weekday, contributionCount, contributionLevel } = day ?? {};
+                if (!/^\d{4}-\d{2}-\d{2}$/.test(date) || !Number.isInteger(weekday) ||
+                    weekday < 0 || weekday > 6 || !Number.isInteger(contributionCount) ||
+                    contributionCount < 0 || !levels.has(contributionLevel)) {
+                  throw new Error("GitHub GraphQL returned an invalid calendar day.");
+                }
+                return { date, weekday, contributionCount, contributionLevel, week };
+              });
+            });
+          }
+          PINBALL_GITHUB_CALENDAR
+          cat > "$source_dir/pinball-replay.mjs" <<'PINBALL_PINBALL_REPLAY'
+          const levels = ["NONE", "FIRST_QUARTILE", "SECOND_QUARTILE", "THIRD_QUARTILE", "FOURTH_QUARTILE"];
+          const width = 750;
+          const height = 230;
+          const tileSize = 9.5;
+          const columnPitch = 12.25;
+          const rowPitch = 13;
+          const firstColumn = 31;
+          const firstRow = 64;
+          const radius = 4.5;
+          const dt = 1 / 120;
+          const sampleEvery = 4;
+
+          function reflect(ball, nx, ny) {
+            const approach = ball.vx * nx + ball.vy * ny;
+            if (approach < 0) {
+              ball.vx -= 2 * approach * nx;
+              ball.vy -= 2 * approach * ny;
+            }
+          }
+
+          function moveThroughLauncher(ball, age) {
+            const next = ball.launch.findIndex(([time]) => time >= age);
+            if (next < 0) return false;
+
+            const [before, x1, y1] = ball.launch[Math.max(0, next - 1)];
+            const [after, x2, y2] = ball.launch[next];
+            const portion = next === 0 ? 0 : (age - before) / (after - before);
+            ball.x = x1 + (x2 - x1) * portion;
+            ball.y = y1 + (y2 - y1) * portion;
+            return true;
+          }
+
+          function moveOnField(ball, time, flips) {
+            ball.vy += 210 * dt;
+            ball.x += ball.vx * dt;
+            ball.y += ball.vy * dt;
+            if (ball.x < 22 + radius || ball.x > 695 - radius) {
+              ball.x = Math.min(695 - radius, Math.max(22 + radius, ball.x));
+              ball.vx = ball.x < width / 2 ? Math.abs(ball.vx) : -Math.abs(ball.vx);
+            }
+            if (ball.y < 55 + radius) {
+              ball.y = 55 + radius;
+              ball.vy = Math.abs(ball.vy);
+            }
+
+            const left = ball.x < width / 2;
+            const inFlipperLane = ball.x >= 312 && ball.x <= 438;
+            const slope = left ? 39 / 302 : -39 / 269;
+            const floor = inFlipperLane ? 198 : 154 + slope * (ball.x - (left ? 22 : 695));
+            if (ball.y + radius >= floor && ball.vy > 0) {
+              ball.y = floor - radius;
+              if (inFlipperLane) {
+                ball.vx = left ? 155 : -155;
+                ball.vy = -260;
+                flips.push({ time, side: left ? "left" : "right" });
+              } else {
+                const length = Math.hypot(slope, 1);
+                reflect(ball, slope / length, -1 / length);
+                ball.vy = Math.min(ball.vy, -115);
+              }
+            }
+            const speed = Math.hypot(ball.vx, ball.vy);
+            if (speed > 345) {
+              ball.vx *= 345 / speed;
+              ball.vy *= 345 / speed;
+            }
+          }
+
+          export function createReplay(days) {
+            const cells = days.map(day => ({
+              x: firstColumn + day.week * columnPitch,
+              y: firstRow + day.weekday * rowPitch,
+              level: levels.indexOf(day.contributionLevel),
+              count: day.contributionCount,
+              hitAt: null
+            }));
+            const activeColumns = new Map();
+            for (const cell of cells) {
+              if (cell.level < 1) continue;
+              const column = Math.round((cell.x - firstColumn) / columnPitch);
+              const row = Math.round((cell.y - firstRow) / rowPitch);
+              if (!activeColumns.has(column)) activeColumns.set(column, []);
+              activeColumns.get(column)[row] = cell;
+            }
+
+            const firstInEachColumn = [...activeColumns.values()].map(rows => rows.find(Boolean));
+            const target = firstInEachColumn.findLast(cell => cell.level === 4) ?? firstInEachColumn.at(-1);
+            const flight = target
+              ? [[1.52, 690, 54], [1.85 + (690 - target.x) / 370, target.x - 3.2, 55]]
+              : [[1.52, 690, 54], [1.67, 672, 57]];
+            const launch = [[0, 722, 200], [.42, 722, 200], [1.33, 722, 65], ...flight];
+            const bonusLaunch = [[0, 722, 200], [.58, 722, 64], [.76, 694, 53], [.89, 675, 57]];
+            const balls = [{
+              bonus: false, visibleAt: 0, launch, x: 722, y: 200,
+              vx: target ? 0 : -215, vy: target ? 205 : 110, points: []
+            }];
+            const hits = [];
+            const flips = [];
+            let end = 14.5;
+            let nextBonusAt = 0;
+
+            for (let frame = 0; frame <= Math.ceil(end / dt); frame += 1) {
+              const time = frame * dt;
+              for (const ball of balls) {
+                if (time < ball.visibleAt) continue;
+                if (!moveThroughLauncher(ball, time - ball.visibleAt)) {
+                  moveOnField(ball, time, flips);
+                  const col = Math.round((ball.x - firstColumn - tileSize / 2) / columnPitch);
+                  const row = Math.round((ball.y - firstRow - tileSize / 2) / rowPitch);
+                  for (let c = col - 1; c <= col + 1; c += 1) {
+                    const nearby = activeColumns.get(c);
+                    if (!nearby) continue;
+                    for (let r = row - 1; r <= row + 1; r += 1) {
+                      const cell = nearby[r];
+                      if (!cell || cell.hitAt !== null) continue;
+                      const dx = ball.x - Math.max(cell.x, Math.min(ball.x, cell.x + tileSize));
+                      const dy = ball.y - Math.max(cell.y, Math.min(ball.y, cell.y + tileSize));
+                      const distance = Math.hypot(dx, dy);
+                      if (distance >= radius) continue;
+                      if (distance > 0) reflect(ball, dx / distance, dy / distance);
+                      cell.hitAt = time;
+                      const bonus = cell.level === 4;
+                      hits.push({
+                        time, x: cell.x + tileSize / 2, y: cell.y + tileSize / 2, count: cell.count, bonus
+                      });
+                      if (bonus) {
+                        const visibleAt = Math.max(time, Math.min(nextBonusAt, time + .35));
+                        nextBonusAt = visibleAt + .22;
+                        end = Math.max(end, visibleAt + 1.35);
+                        balls.push({
+                          bonus: true, visibleAt, launch: bonusLaunch, x: 722, y: 200, points: [],
+                          vx: -200 - (balls.length % 5) * 17, vy: 90 + (balls.length % 6) * 17
+                        });
+                      }
+                    }
+                  }
+                }
+                if (frame % sampleEvery === 0 || !ball.points.length) {
+                  ball.points.push({ time, x: ball.x, y: ball.y });
+                }
+              }
+            }
+
+            return { width, height, duration: end + 1.15, tileSize, cells, balls, hits, flips };
+          }
+          PINBALL_PINBALL_REPLAY
+          cat > "$source_dir/render-pinball.mjs" <<'PINBALL_RENDER_PINBALL'
+          function percent(time, duration) {
+            return Number(Math.min(1, Math.max(0, time / duration)).toFixed(6));
+          }
+
+          function animation(attribute, frames, duration, { discrete = false, transform } = {}) {
+            const keys = new Map(frames.map(([time, value]) => [percent(time, duration), value]));
+            const timeline = [...keys].sort(([a], [b]) => a - b);
+            if (timeline[0][0] > 0) timeline.unshift([0, timeline[0][1]]);
+            if (timeline.at(-1)[0] < 1) timeline.push([1, timeline.at(-1)[1]]);
+            const kind = transform ? `animateTransform type="${transform}"` : "animate";
+            return `<${kind} attributeName="${attribute}" dur="${duration}s" repeatCount="indefinite"${discrete ? ' calcMode="discrete"' : ""} keyTimes="${timeline.map(([time]) => time).join(";")}" values="${timeline.map(([, value]) => value).join(";")}"/>`;
+          }
+
+          function visibility(from, to, duration) {
+            const initial = from <= 0 ? "visible" : "hidden";
+            const frames = [[0, initial]];
+            if (from > 0) frames.push([from, "visible"]);
+            if (to < duration) frames.push([to, "hidden"]);
+            return frames.length === 1 ? "" : animation("visibility", frames, duration, { discrete: true });
+          }
+
+          // Keep bounces and changes in speed by measuring the error at the original sample time.
+          function simplifyTrajectory(points) {
+            if (points.length < 3) return points;
+            const keep = new Uint8Array(points.length);
+            const last = points.length - 1;
+            keep[0] = 1;
+            keep[last] = 1;
+            const spans = [[0, last]];
+            while (spans.length) {
+              const [start, end] = spans.pop();
+              const a = points[start];
+              const b = points[end];
+              let largestError = .5 ** 2;
+              let split = -1;
+              for (let i = start + 1; i < end; i += 1) {
+                const point = points[i];
+                const ratio = (point.time - a.time) / (b.time - a.time);
+                const dx = point.x - (a.x + (b.x - a.x) * ratio);
+                const dy = point.y - (a.y + (b.y - a.y) * ratio);
+                const error = dx * dx + dy * dy;
+                if (error > largestError) {
+                  largestError = error;
+                  split = i;
+                }
+              }
+              if (split >= 0) {
+                keep[split] = 1;
+                spans.push([start, split], [split, end]);
+              }
+            }
+            return points.filter((_, index) => keep[index]);
+          }
+
+          function renderBall(ball, duration) {
+            const { points, visibleAt, bonus } = ball;
+            const first = points[0];
+            if (!first) return "";
+            const positionFrames = simplifyTrajectory(points).map(({ time, x, y }) => [
+              time, `${+x.toFixed(2)} ${+y.toFixed(2)}`
+            ]);
+            return `<g class="ball${bonus ? " bonus-ball" : ""}" visibility="${visibleAt > 0 ? "hidden" : "visible"}">
+            ${visibility(visibleAt, duration, duration)}
+            <g transform="translate(${first.x} ${first.y})">
+              ${animation("transform", positionFrames, duration, { transform: "translate" })}
+              <circle class="ball-halo" r="7"/>
+              <circle class="ball-core" r="4.25"/>
+            </g>
+          </g>`;
+          }
+
+          function renderHit(hit, duration) {
+            if (hit.time >= duration) return "";
+            const fade = Math.min(hit.time + .42, duration);
+            const radius = animation("r", [[0, 5], [hit.time, 5], [fade, 16]], duration);
+            const opacity = animation("opacity", [[0, .94], [hit.time, .94], [fade, 0]], duration);
+            return `<g visibility="${hit.time > 0 ? "hidden" : "visible"}">${visibility(hit.time, fade, duration)}
+              <circle class="impact${hit.bonus ? " bonus-impact" : ""}" cx="${hit.x}" cy="${hit.y}" r="5">
+                ${radius}${opacity}
+              </circle>
+            </g>`;
+          }
+
+          const flipperGeometry = {
+            left: { x: 324, end: 361, direction: -1 },
+            right: { x: 426, end: 389, direction: 1 }
+          };
+
+          function renderFlipper(side, flips, duration) {
+            const { x, end, direction } = flipperGeometry[side];
+            const y = 193;
+            const frames = [[0, 0]];
+            for (const { time } of flips.filter(event => event.side === side).sort((a, b) => a.time - b.time)) {
+              while (frames.at(-1)[0] > time) frames.pop();
+              frames.push([time, 0], [time + .04, 29 * direction], [time + .21, 0]);
+            }
+            const geometry = `<path class="paddle" d="M${x} ${y}L${end} 201"/>
+              <circle class="pin" cx="${x}" cy="${y}" r="3.1"/>`;
+            if (frames.length === 1) return geometry;
+            const rotations = frames.map(([time, degrees]) => [time, `${degrees} ${x} ${y}`]);
+            return `<g class="motion">
+              ${animation("transform", rotations, duration, { transform: "rotate" })}
+              ${geometry}
+            </g><g class="still">${geometry}</g>`;
+          }
+
+          function tally(events, initial = 0) {
+            const states = new Map([[0, initial]]);
+            let total = initial;
+            for (const [time, addition] of events.sort(([a], [b]) => a - b)) {
+              total += addition;
+              states.set(time, total);
+            }
+            return [...states];
+          }
+
+          function renderCounter(timeline, right, duration) {
+            const values = timeline.map(([from, value], index) => {
+              const to = timeline[index + 1]?.[0] ?? duration;
+              return `<text class="value" x="${right}" y="32" visibility="${from > 0 ? "hidden" : "visible"}">
+                ${visibility(from, to, duration)}${value}
+              </text>`;
+            });
+            return `<g class="motion">${values.join("")}</g>
+              <text class="value still" x="${right}" y="32">${timeline[0][1]}</text>`;
+          }
+
+          export function renderPinball({ width, height, duration, tileSize, cells, balls, hits, flips }) {
+            const tiles = cells.map(({ x, y, level }) =>
+              `<rect class="tile level-${level}" x="${x}" y="${y}" width="${tileSize}" height="${tileSize}" rx="1.8"/>`
+            );
+            const dims = cells.filter(cell => cell.hitAt != null && cell.hitAt < duration)
+              .map(({ x, y, hitAt }) =>
+                `<rect class="spent" x="${x}" y="${y}" width="${tileSize}" height="${tileSize}" rx="1.8" visibility="${hitAt > 0 ? "hidden" : "visible"}">
+                  ${visibility(hitAt, duration, duration)}
+                </rect>`
+              );
+            const score = tally(hits.map(hit => [hit.time, hit.count]));
+            const ballsInPlay = tally(balls.map(ball => [ball.visibleAt, 1]));
+
+            return `<svg xmlns="http://www.w3.org/2000/svg" width="${width}" height="${height}" viewBox="0 0 ${width} ${height}" role="img" aria-labelledby="pinball-title pinball-description">
+            <title id="pinball-title">GitHub contribution pinball</title>
+            <desc id="pinball-description">A pinball game on the GitHub activity calendar. The first hit on a day adds its contributions to the score. The highest activity tier adds a bonus ball.</desc>
+            <style>
+              :root {
+                color-scheme: light dark;
+                --panel:#fff; --bed:#f6f8fa; --channel:#eaf1ed; --line:#d0d7de; --rail:#98a3ae;
+                --ink:#1f2328; --muted:#59636e; --paddle:#1f883d; --gold:#885f00; --ball:#24292f;
+                --c0:#eaeef2; --c1:#aceebb; --c2:#4ac26b; --c3:#2da44e; --c4:#116329;
+              }
+              @media (prefers-color-scheme: dark) {
+                :root {
+                  --panel:#0d1117; --bed:#151b23; --channel:#1b2b25; --line:#30363d; --rail:#64717e;
+                  --ink:#f0f6fc; --muted:#99a5b3; --paddle:#42c86c; --gold:#f2cc60; --ball:#f0f6fc;
+                  --c0:#222a33; --c1:#0e4429; --c2:#006d32; --c3:#26a641; --c4:#39d353;
+                }
+              }
+              text { font-family:system-ui,-apple-system,sans-serif; }
+              .panel { fill:var(--panel); stroke:var(--line); }
+              .bed { fill:var(--bed); stroke:var(--line); }
+              .rail { fill:none; stroke:var(--rail); stroke-width:1.35; stroke-linecap:round; stroke-linejoin:round; }
+              .channel { fill:var(--channel); }
+              .heading { fill:var(--ink); font-size:18px; font-weight:650; }
+              .label { fill:var(--muted); font-size:12px; }
+              .value { fill:var(--ink); font-size:16px; font-weight:650; text-anchor:end; font-variant-numeric:tabular-nums; }
+              .level-0 { fill:var(--c0); }
+              .level-1 { fill:var(--c1); }
+              .level-2 { fill:var(--c2); }
+              .level-3 { fill:var(--c3); }
+              .level-4 { fill:var(--c4); stroke:var(--gold); stroke-width:1.1; }
+              .spent { fill:var(--bed); opacity:.72; }
+              .impact { fill:none; stroke:var(--paddle); stroke-width:1.7; }
+              .bonus-impact { stroke:var(--gold); }
+              .paddle { fill:none; stroke:var(--paddle); stroke-width:7; stroke-linecap:round; }
+              .pin { fill:var(--rail); }
+              .ball { --core:var(--ball); }
+              .bonus-ball { --core:var(--gold); }
+              .ball-halo { fill:var(--core); opacity:.2; }
+              .ball-core { fill:var(--core); stroke:var(--bed); stroke-width:.9; }
+              .still { display:none; }
+              @media (prefers-reduced-motion: reduce) {
+                .motion { display:none; }
+                .still { display:inline; }
+              }
+            </style>
+            <rect class="panel" x=".5" y=".5" width="${width - 1}" height="${height - 1}" rx="16"/>
+            <text class="heading" x="24" y="32">Contribution pinball</text>
+            <text class="label" x="528" y="31">Score</text>
+            ${renderCounter(score, 621, duration)}
+            <path class="rail" d="M639 18V35" opacity=".39"/>
+            <text class="label" x="657" y="31">Balls</text>
+            ${renderCounter(ballsInPlay, 725, duration)}
+            <rect class="bed" x="12" y="43" width="${width - 24}" height="164" rx="13"/>
+            <path class="channel" d="M698 69Q722 70 731 84V195Q731 201 724 201H705Q698 201 698 195Z"/>
+            <path class="rail" d="M22 154V72Q22 55 42 55H681Q722 55 722 77V198M695 80V154M22 154L324 193M695 154L426 193"/>
+            <path class="rail" opacity=".45" d="M34 151L116 163M681 151L599 162M714 199h16"/>
+            <g>${tiles.join("")}</g>
+            <g class="motion">${dims.join("")}${hits.map(hit => renderHit(hit, duration)).join("")}</g>
+            ${renderFlipper("left", flips, duration)}
+            ${renderFlipper("right", flips, duration)}
+            <g class="motion">${balls.map(ball => renderBall(ball, duration)).join("")}</g>
+            <g class="ball still" transform="translate(722 200)"><circle class="ball-core" r="4.25"/></g>
+            <rect class="tile level-4" x="24" y="215" width="9" height="9" rx="1.8"/>
+            <text class="label" x="41" y="224">Top activity tier adds a ball</text>
+          </svg>\n`;
+          }
+          PINBALL_RENDER_PINBALL
+          node "$source_dir/generate-pinball.mjs"
+
+      - name: Publish SVG
+        shell: bash
+        run: |
+          branch=pinball-output
+          asset=contribution-pinball.svg
+          generated="assets/$asset"
+          test -s "$generated"
+
+          parent=()
+          if git ls-remote --exit-code origin "refs/heads/$branch" >/dev/null; then
+            git fetch --no-tags --depth=1 origin "refs/heads/$branch"
+            parent=(-p "$(git rev-parse FETCH_HEAD)")
+          else
+            status=$?
+            if [[ "$status" != 2 ]]; then
+              exit "$status"
+            fi
+          fi
+
+          # Build the output-branch commit without changing the checked-out branch.
+          index_dir=$(mktemp -d)
+          export GIT_INDEX_FILE="$index_dir/index"
+          trap 'rm -f -- "$GIT_INDEX_FILE"; rmdir -- "$index_dir"' EXIT
+
+          if [[ ${#parent[@]} -gt 0 ]]; then
+            git read-tree "${parent[1]}"
+          fi
+          blob=$(git hash-object -w -- "$generated")
+          git update-index --add --cacheinfo "100644,$blob,$asset"
+          tree=$(git write-tree)
+          if [[ ${#parent[@]} -gt 0 && "$tree" == "$(git rev-parse "${parent[1]}^{tree}")" ]]; then
+            exit 0
+          fi
+
+          git config --local user.name 'github-actions[bot]'
+          git config --local user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          commit=$(git commit-tree "$tree" "${parent[@]}" -m 'Update contribution pinball')
+          git push origin "$commit:refs/heads/$branch"
+
+      - name: Add SVG to profile README
+        if: github.event_name != 'schedule'
+        shell: bash
+        env:
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        run: |
+          git fetch --no-tags --depth=1 origin "refs/heads/$DEFAULT_BRANCH"
+          parent=$(git rev-parse FETCH_HEAD)
+          url="https://raw.githubusercontent.com/$GITHUB_REPOSITORY/pinball-output/contribution-pinball.svg"
+          draft_dir=$(mktemp -d)
+          readme="$draft_dir/README.md"
+          export GIT_INDEX_FILE="$draft_dir/index"
+          trap 'rm -f -- "$readme" "$GIT_INDEX_FILE"; rmdir -- "$draft_dir"' EXIT
+
+          mode=100644
+          if git cat-file -e "$parent:README.md" 2>/dev/null; then
+            entry=$(git ls-tree "$parent" -- README.md)
+            mode=${entry%% *}
+            if [[ "$mode" != 100644 && "$mode" != 100755 ]]; then
+              echo 'README.md must be a regular file.' >&2
+              exit 1
+            fi
+            git show "$parent:README.md" > "$readme"
+            if grep -Fq -- "$url" "$readme"; then
+              exit 0
+            fi
+            printf '\n\n' >> "$readme"
+          else
+            : > "$readme"
+          fi
+          printf '![GitHub Contribution Pinball](%s)\n' "$url" >> "$readme"
+
+          git read-tree "$parent"
+          blob=$(git hash-object -w -- "$readme")
+          git update-index --add --cacheinfo "$mode,$blob,README.md"
+          tree=$(git write-tree)
+          git config --local user.name 'github-actions[bot]'
+          git config --local user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          commit=$(git commit-tree "$tree" -p "$parent" -m 'Add contribution pinball to profile README')
+          git push origin "$commit:refs/heads/$DEFAULT_BRANCH"
