@@ -147,8 +147,7 @@ jobs:
           const sampleEvery = 4;
           const launchX = 722;
           const launchY = 200;
-          const speedLimit = 225;
-          const guidanceSpeed = 182;
+          const speedLimit = 345;
           const pointsPerBall = 200;
           const ballLimit = 6;
 
@@ -157,22 +156,37 @@ jobs:
           const center = (fieldLeft + fieldRight) / 2;
           const railBase = 154;
           const pivotY = 193;
+          const tipY = 201;
           const gateY = 203;
           const gateHalf = 14;
           const pivotOffset = 51;
           const railSlope = (pivotY - railBase) / (center - pivotOffset - fieldLeft);
+          const paddleSlope = (tipY - pivotY) / (pivotOffset - gateHalf);
 
           export const field = {
-            left: fieldLeft, right: fieldRight, top: 55, center, railBase, pivotY, gateY, gateHalf,
+            left: fieldLeft, right: fieldRight, top: 55, center, railBase, pivotY, tipY, gateY, gateHalf,
             leftPivot: center - pivotOffset, rightPivot: center + pivotOffset
           };
 
-          function reflect(ball, nx, ny) {
+          const [leftTip, rightTip] = [center - gateHalf, center + gateHalf];
+          const boardSurfaces = [
+            { ax: fieldLeft, ay: field.top, bx: fieldRight, by: field.top, kind: "top" },
+            { ax: fieldRight, ay: field.top, bx: fieldRight, by: railBase, kind: "side" },
+            { ax: fieldRight, ay: railBase, bx: field.rightPivot, by: pivotY, kind: "bottom" },
+            { ax: field.rightPivot, ay: pivotY, bx: rightTip, by: tipY, kind: "bottom", paddle: "right" },
+            { ax: rightTip, ay: gateY, bx: leftTip, by: gateY, kind: "gate" },
+            { ax: leftTip, ay: tipY, bx: field.leftPivot, by: pivotY, kind: "bottom", paddle: "left" },
+            { ax: field.leftPivot, ay: pivotY, bx: fieldLeft, by: railBase, kind: "bottom" },
+            { ax: fieldLeft, ay: railBase, bx: fieldLeft, by: field.top, kind: "side" }
+          ];
+
+          function reflect(ball, nx, ny, surfaceSpeed = 0) {
             const approach = ball.vx * nx + ball.vy * ny;
-            if (approach < 0) {
-              ball.vx -= 2 * approach * nx;
-              ball.vy -= 2 * approach * ny;
-            }
+            if (approach >= 0) return false;
+            const impulse = 2 * (surfaceSpeed - approach);
+            ball.vx += impulse * nx;
+            ball.vy += impulse * ny;
+            return true;
           }
 
           function moveThroughLauncher(ball, time) {
@@ -189,72 +203,45 @@ jobs:
           }
 
           function floorAt(x) {
-            const distanceInward = Math.min(x - field.left, field.right - x);
-            return Math.min(pivotY, railBase + railSlope * distanceInward);
+            const offset = Math.abs(x - center);
+            if (offset >= pivotOffset) return railBase + railSlope * (center - field.left - offset);
+            if (offset >= gateHalf) return pivotY + paddleSlope * (pivotOffset - offset);
+            return gateY;
           }
 
-          function moveOnField(ball, time, flips) {
-            ball.vy += 125 * dt;
+          function moveOnField(ball, time, flips, gateOpen = false) {
+            ball.vy += 210 * dt;
             ball.x += ball.vx * dt;
             ball.y += ball.vy * dt;
-            let bounced = false;
-            if (ball.x < field.left + radius || ball.x > field.right - radius) {
-              ball.x = Math.min(field.right - radius, Math.max(field.left + radius, ball.x));
-              ball.vx = ball.x < center ? Math.abs(ball.vx) : -Math.abs(ball.vx);
-              bounced = true;
-            }
-            if (ball.y < field.top + radius) {
-              ball.y = field.top + radius;
-              ball.vy = Math.abs(ball.vy);
-              bounced = true;
-            }
-            const left = ball.x < center;
-            const inFlipperLane = Math.abs(ball.x - center) <= pivotOffset;
-            const floor = inFlipperLane ? 198 : floorAt(ball.x);
-            if (ball.y + radius >= floor && ball.vy > 0) {
-              ball.y = floor - radius;
-              if (inFlipperLane) {
-                ball.vx = left ? 102 : -102;
-                ball.vy = -197;
-                flips.push({ time, side: left ? "left" : "right" });
-              } else {
-                const length = Math.hypot(railSlope, 1);
-                reflect(ball, (left ? railSlope : -railSlope) / length, -1 / length);
-                ball.vy = Math.min(ball.vy, -75);
+            let contact = null;
+            for (const { ax, ay, bx, by, kind, paddle } of boardSurfaces) {
+              if (kind === "gate" && gateOpen) continue;
+              const sx = bx - ax;
+              const sy = by - ay;
+              const projection = ((ball.x - ax) * sx + (ball.y - ay) * sy) / (sx * sx + sy * sy);
+              const closest = Math.min(1, Math.max(0, projection));
+              const dx = ball.x - (ax + closest * sx);
+              const dy = ball.y - (ay + closest * sy);
+              const distance = Math.hypot(dx, dy);
+              if (distance >= radius) continue;
+              const length = Math.hypot(sx, sy);
+              const nx = distance > 0 ? dx / distance : -sy / length;
+              const ny = distance > 0 ? dy / distance : sx / length;
+              ball.x += nx * (radius - distance);
+              ball.y += ny * (radius - distance);
+              const drive = paddle ? 45 + 30 * Math.sin(time * 3.1 + (paddle === "right" ? 1.8 : 0)) : 0;
+              if (reflect(ball, nx, ny, drive)) {
+                contact = kind;
+                if (paddle) flips.push({ time, side: paddle });
               }
-              bounced = true;
             }
+            if (gateOpen && ball.y >= gateY && Math.abs(ball.x - center) < gateHalf) return "exit";
             const speed = Math.hypot(ball.vx, ball.vy);
             if (speed > speedLimit) {
               ball.vx *= speedLimit / speed;
               ball.vy *= speedLimit / speed;
             }
-            return bounced;
-          }
-
-          function nearestCell(ball, remaining, reserved) {
-            let best;
-            let distance = Infinity;
-            for (const cell of remaining) {
-              if (reserved.has(cell)) continue;
-              const gap = Math.hypot(cell.x + tileSize / 2 - ball.x, cell.y + tileSize / 2 - ball.y);
-              if (gap < distance) {
-                best = cell;
-                distance = gap;
-              }
-            }
-            return best;
-          }
-
-          function moveTowardCell(ball) {
-            const dx = ball.target.x + tileSize / 2 - ball.x;
-            const dy = ball.target.y + tileSize / 2 - ball.y;
-            const distance = Math.hypot(dx, dy) || 1;
-            const speed = Math.min(guidanceSpeed, distance / dt);
-            ball.vx = dx / distance * speed;
-            ball.vy = dy / distance * speed;
-            ball.x += ball.vx * dt;
-            ball.y += ball.vy * dt;
+            return contact;
           }
 
           function sampledPoint(ball, time) {
@@ -280,24 +267,28 @@ jobs:
           function drainBall(ball, openAt, index, flips) {
             let time = openAt;
             let frame = 0;
-            let bounced;
+            let contact;
             do {
               frame += 1;
               time = openAt + frame * dt;
-              bounced = moveOnField(ball, time, flips);
-              if (bounced || frame % sampleEvery === 0) sampledPoint(ball, time);
-            } while (!bounced);
+              contact = moveOnField(ball, time, flips, true);
+              if (contact || frame % sampleEvery === 0) sampledPoint(ball, time);
+            } while (!contact);
 
+            if (contact === "exit") {
+              ball.hiddenAt = arcTo(ball, time, ball.x, 220, 180, 0);
+              return;
+            }
             const side = ball.x < center ? -1 : 1;
-            const topBounce = Math.abs(ball.y - (field.top + radius)) < .01;
+            const topBounce = contact === "top";
             const bankX = topBounce
               ? center + side * (115 - (index % 3) * 15)
               : center + (ball.x - center) * .46;
             const bankY = topBounce ? floorAt(bankX) - radius : field.top + radius;
-            time = arcTo(ball, time, bankX, bankY, 152, topBounce ? 0 : 20);
+            time = arcTo(ball, time, bankX, bankY, 218, topBounce ? 0 : 20);
             const drainX = center + ((index % 3) - 1) * 5;
-            time = arcTo(ball, time, drainX, gateY, 156, topBounce ? 62 : 0);
-            ball.hiddenAt = arcTo(ball, time, drainX, 220, 92, 0);
+            time = arcTo(ball, time, drainX, gateY, 226, topBounce ? 62 : 0);
+            ball.hiddenAt = arcTo(ball, time, drainX, 220, 180, 0);
           }
 
           export function createReplay(days) {
@@ -317,8 +308,8 @@ jobs:
               activeColumns.get(column)[row] = cell;
             }
 
-            const launch = [[0, launchX, launchY], [.38, launchX, launchY], [1.32, launchX, 65], [1.58, 690, 54], [1.76, 660, 61]];
-            const bonusLaunch = [[0, launchX, launchY], [.87, launchX, 65], [1.1, 695, 55], [1.24, 671, 61]];
+            const launch = [[0, launchX, launchY], [.42, launchX, launchY], [1.33, launchX, 65], [1.52, 701, 49], [1.67, 673, 59]];
+            const bonusLaunch = [[0, launchX, launchY], [.58, launchX, 65], [.76, 701, 49], [.91, 674, 59]];
             const balls = [];
             const hits = [];
             const flips = [];
@@ -331,8 +322,8 @@ jobs:
               const endOfLaunch = visibleAt + path.at(-1)[0];
               balls.push({
                 bonus, visibleAt, readyAt: endOfLaunch, launch: path, x: launchX, y: launchY,
-                vx: -162 - (balls.length % 3) * 12, vy: 59 + (balls.length % 4) * 19,
-                lastHitAt: endOfLaunch, target: null, points: []
+                vx: -200 - (balls.length % 5) * 17, vy: 90 + (balls.length % 6) * 17,
+                points: []
               });
               readyAt = Math.max(readyAt, endOfLaunch);
             }
@@ -344,18 +335,9 @@ jobs:
               time = frame * dt;
               for (const ball of balls) {
                 if (time < ball.visibleAt) continue;
+                let contact = false;
                 if (!moveThroughLauncher(ball, time)) {
-                  if (!remaining.has(ball.target)) ball.target = null;
-                  if (ball.target) {
-                    moveTowardCell(ball);
-                  } else {
-                    const bounced = moveOnField(ball, time, flips);
-                    const waiting = time - ball.lastHitAt;
-                    if (waiting >= 1.35 || (bounced && waiting >= .8)) {
-                      const reserved = new Set(balls.map(other => other.target));
-                      ball.target = nearestCell(ball, remaining, reserved);
-                    }
-                  }
+                  contact = Boolean(moveOnField(ball, time, flips));
                   const col = Math.round((ball.x - firstColumn - tileSize / 2) / columnPitch);
                   const row = Math.round((ball.y - firstRow - tileSize / 2) / rowPitch);
                   for (let c = col - 1; c <= col + 1; c += 1) {
@@ -368,11 +350,16 @@ jobs:
                       const dy = ball.y - Math.max(cell.y, Math.min(ball.y, cell.y + tileSize));
                       const distance = Math.hypot(dx, dy);
                       if (distance >= radius) continue;
-                      if (distance > 0) reflect(ball, dx / distance, dy / distance);
+                      if (distance > 0) {
+                        const nx = dx / distance;
+                        const ny = dy / distance;
+                        ball.x += nx * (radius - distance);
+                        ball.y += ny * (radius - distance);
+                        reflect(ball, nx, ny);
+                      }
+                      contact = true;
                       remaining.delete(cell);
                       cell.hitAt = time;
-                      ball.target = null;
-                      ball.lastHitAt = time;
                       score += cell.count;
                       const targetBallCount = Math.min(ballLimit, 1 + Math.floor(score / pointsPerBall));
                       const bonus = targetBallCount > balls.length;
@@ -387,7 +374,7 @@ jobs:
                     }
                   }
                 }
-                if (frame % sampleEvery === 0 || !ball.points.length) sampledPoint(ball, time);
+                if (contact || frame % sampleEvery === 0 || !ball.points.length) sampledPoint(ball, time);
               }
               frame += 1;
             }
@@ -488,26 +475,25 @@ jobs:
           }
 
           const flipperGeometry = {
-            left: { x: field.leftPivot, end: field.center - field.gateHalf, direction: -1 },
-            right: { x: field.rightPivot, end: field.center + field.gateHalf, direction: 1 }
+            left: { x: field.leftPivot, end: field.center - field.gateHalf },
+            right: { x: field.rightPivot, end: field.center + field.gateHalf }
           };
 
           function renderFlipper(side, flips, duration) {
-            const { x, end, direction } = flipperGeometry[side];
+            const { x, end } = flipperGeometry[side];
             const y = field.pivotY;
             const frames = [[0, 0]];
             for (const { time } of flips.filter(event => event.side === side).sort((a, b) => a.time - b.time)) {
               while (frames.at(-1)[0] > time) frames.pop();
-              frames.push([time, 0], [time + .04, 29 * direction], [time + .21, 0]);
+              frames.push([time, 1], [time + .21, 0]);
             }
-            const geometry = `<path class="paddle" d="M${x} ${y}L${end} 201"/>
+            const shape = `M${x} ${y}L${end} ${field.tipY}`;
+            const geometry = `<path class="paddle" d="${shape}"/>
               <circle class="pin" cx="${x}" cy="${y}" r="3.1"/>`;
             if (frames.length === 1) return geometry;
-            const rotations = frames.map(([time, degrees]) => [time, `${degrees} ${x} ${y}`]);
-            return `<g class="motion">
-              ${animation("transform", rotations, duration, { transform: "rotate" })}
-              ${geometry}
-            </g><g class="still">${geometry}</g>`;
+            const opacity = animation("opacity", frames, duration, { discrete: true });
+            return `${geometry}
+              <path class="paddle-flash motion" d="${shape}" opacity="0">${opacity}</path>`;
           }
 
           function renderGate(openAt, duration) {
@@ -539,10 +525,45 @@ jobs:
             return [...states];
           }
 
+          function scoreReadouts(hits) {
+            const blocks = [];
+            for (const { time, count, bonus } of hits) {
+              const block = blocks.at(-1);
+              if (block && time - block.start <= .12) {
+                block.time = time;
+                block.count += count;
+                block.bonus ||= bonus;
+              } else {
+                blocks.push({ start: time, time, count, bonus });
+              }
+            }
+            const score = [[0, 0]];
+            const gains = [[0, ""]];
+            let total = 0;
+            let goldUntil = 0;
+            let gainUntil = 0;
+            for (const { time, count, bonus } of blocks) {
+              if (goldUntil && goldUntil < time) {
+                score.push([goldUntil, total]);
+                goldUntil = 0;
+              }
+              if (gainUntil && gainUntil < time) gains.push([gainUntil, ""]);
+              total += count;
+              if (bonus) goldUntil = time + .9;
+              score.push([time, total, time < goldUntil]);
+              gains.push([time, "+" + count]);
+              gainUntil = time + .75;
+            }
+            if (goldUntil) score.push([goldUntil, total]);
+            if (gainUntil) gains.push([gainUntil, ""]);
+            return { score, gains };
+          }
+
           function renderCounter(timeline, right, duration, { y = 32, textClass = "value", suffix = "" } = {}) {
-            const values = timeline.map(([from, value], index) => {
+            const values = timeline.map(([from, value, highlighted], index) => {
+              if (value === "") return "";
               const to = timeline[index + 1]?.[0] ?? duration;
-              return `<text class="${textClass}" x="${right}" y="${y}" visibility="${from > 0 ? "hidden" : "visible"}">
+              return `<text class="${textClass}${highlighted ? " score-gold" : ""}" x="${right}" y="${y}" visibility="${from > 0 ? "hidden" : "visible"}">
                 ${visibility(from, to, duration)}${value}${suffix}
               </text>`;
             });
@@ -560,16 +581,17 @@ jobs:
                   ${visibility(hitAt, duration, duration)}
                 </rect>`
               );
-            const score = tally(hits.map(hit => [hit.time, hit.count]));
+            const { score, gains } = scoreReadouts(hits);
             const ballsInPlay = tally(balls.flatMap(ball => [[ball.visibleAt, 1], [ball.hiddenAt, -1]]));
             const daysCleared = tally(hits.map(hit => [hit.time, 1]));
 
-            return `<svg xmlns="http://www.w3.org/2000/svg" width="${width}" height="${height}" viewBox="0 0 ${width} ${height}" role="img" aria-labelledby="pinball-title pinball-description">
+            return `<svg xmlns="http://www.w3.org/2000/svg" width="${width}" height="${height}" viewBox="0 0 ${width} ${height}" preserveAspectRatio="xMidYMid meet" role="img" aria-labelledby="pinball-title pinball-description">
             <title id="pinball-title">GitHub contribution pinball</title>
             <desc id="pinball-description">A pinball game on the GitHub activity calendar. Every ${pointsPerBall} points launches one bonus ball, up to ${ballLimit} balls. When all active days are collected, the gate opens and the balls leave the field.</desc>
             <style>
               :root {
                 color-scheme: light dark;
+                overflow:hidden;
                 --panel:#fff; --bed:#f6f8fa; --channel:#eaf1ed; --line:#d0d7de; --rail:#98a3ae;
                 --ink:#1f2328; --muted:#59636e; --paddle:#1f883d; --gold:#885f00; --ball:#24292f;
                 --c0:#eaeef2; --c1:#aceebb; --c2:#4ac26b; --c3:#2da44e; --c4:#116329;
@@ -589,16 +611,19 @@ jobs:
               .heading { fill:var(--ink); font-size:18px; font-weight:650; }
               .label { fill:var(--muted); font-size:12px; }
               .value { fill:var(--ink); font-size:16px; font-weight:650; text-anchor:end; font-variant-numeric:tabular-nums; }
+              .gain { fill:var(--ink); font-size:12px; text-anchor:end; font-variant-numeric:tabular-nums; }
+              .score-gold { fill:var(--gold); }
               .days { text-anchor:end; font-variant-numeric:tabular-nums; }
               .level-0 { fill:var(--c0); }
               .level-1 { fill:var(--c1); }
               .level-2 { fill:var(--c2); }
               .level-3 { fill:var(--c3); }
               .level-4 { fill:var(--c4); }
-              .spent { fill:var(--bed); opacity:.87; }
+              .spent { fill:var(--bed); opacity:.72; }
               .impact { fill:none; stroke:var(--paddle); stroke-width:1.7; }
               .bonus-impact { stroke:var(--gold); }
               .paddle { fill:none; stroke:var(--paddle); stroke-width:7; stroke-linecap:round; }
+              .paddle-flash { fill:none; stroke:var(--ink); stroke-width:3; stroke-linecap:round; }
               .pin { fill:var(--rail); }
               .gate-pocket { fill:var(--bed); stroke:var(--line); }
               .gate-leaf { fill:none; stroke:var(--rail); stroke-width:2.5; stroke-linecap:round; }
@@ -613,25 +638,31 @@ jobs:
                 .still { display:inline; }
               }
             </style>
+            <defs>
+              <clipPath id="pinball-field-clip" clipPathUnits="userSpaceOnUse">
+                <rect x="12" y="43" width="${width - 24}" height="164" rx="13"/>
+                <rect x="${field.center - field.gateHalf - 3}" y="202" width="${2 * field.gateHalf + 6}" height="20" rx="4"/>
+              </clipPath>
+            </defs>
             <rect class="panel" x=".5" y=".5" width="${width - 1}" height="${height - 1}" rx="16"/>
             <text class="heading" x="24" y="32">Contribution pinball</text>
-            <text class="label" x="528" y="31">Score</text>
-            ${renderCounter(score, 621, duration)}
+            <text class="label" x="456" y="31">Score</text>
+            ${renderCounter(score, 553, duration)}
+            ${renderCounter(gains, 605, duration, { textClass: "gain" })}
             <path class="rail" d="M639 18V35" opacity=".39"/>
             <text class="label" x="657" y="31">Balls</text>
             ${renderCounter(ballsInPlay, 725, duration)}
             <rect class="bed" x="12" y="43" width="${width - 24}" height="164" rx="13"/>
             <path class="channel" d="M698 69Q722 70 731 84V195Q731 201 724 201H705Q698 201 698 195Z"/>
-            <path class="rail" d="M${field.left} ${field.railBase}V72Q${field.left} ${field.top} 42 ${field.top}H681Q722 ${field.top} 722 77V198M${field.right} 80V${field.railBase}M${field.left} ${field.railBase}L${field.leftPivot} ${field.pivotY}M${field.right} ${field.railBase}L${field.rightPivot} ${field.pivotY}"/>
+            <path class="rail" d="M${field.left} ${field.railBase}V${field.top}H${field.right}V${field.railBase}M681 55Q700 39 714 53Q722 63 722 77V198M${field.left} ${field.railBase}L${field.leftPivot} ${field.pivotY}M${field.right} ${field.railBase}L${field.rightPivot} ${field.pivotY}"/>
             <path class="rail" opacity=".45" d="M34 151L116 163M681 151L599 162M714 199h16"/>
             <g>${tiles.join("")}</g>
-            <g class="motion">${dims.join("")}${hits.map(hit => renderHit(hit, duration)).join("")}</g>
+            <g class="motion" clip-path="url(#pinball-field-clip)">${dims.join("")}${hits.map(hit => renderHit(hit, duration)).join("")}</g>
             ${renderGate(openAt, duration)}
             ${renderFlipper("left", flips, duration)}
             ${renderFlipper("right", flips, duration)}
-            <g class="motion">${balls.map(ball => renderBall(ball, duration)).join("")}</g>
+            <g class="motion" clip-path="url(#pinball-field-clip)">${balls.map(ball => renderBall(ball, duration)).join("")}</g>
             <g class="ball still" transform="translate(722 200)"><circle class="ball-core" r="4.25"/></g>
-            <text class="label" x="24" y="222">+1 ball per ${pointsPerBall} points</text>
             <text class="label" x="589" y="222">Days collected</text>
             ${renderCounter(daysCleared, 725, duration, { y: 222, textClass: "label days", suffix: "/" + hits.length })}
           </svg>\n`;
@@ -686,7 +717,8 @@ jobs:
         run: |
           git fetch --no-tags --depth=1 origin "refs/heads/$DEFAULT_BRANCH"
           parent=$(git rev-parse FETCH_HEAD)
-          url="https://raw.githubusercontent.com/$GITHUB_REPOSITORY/pinball-output/contribution-pinball.svg"
+          base_url="https://raw.githubusercontent.com/$GITHUB_REPOSITORY/pinball-output/contribution-pinball.svg"
+          url="$base_url?v=physics"
           draft_dir=$(mktemp -d)
           readme="$draft_dir/README.md"
           export GIT_INDEX_FILE="$draft_dir/index"
@@ -704,11 +736,28 @@ jobs:
             if grep -Fq -- "$url" "$readme"; then
               exit 0
             fi
-            printf '\n\n' >> "$readme"
+            if grep -Fq -- "$base_url" "$readme"; then
+              README_PATH="$readme" BASE_URL="$base_url" IMAGE_URL="$url" node --input-type=module <<'PINBALL_UPDATE_LINK'
+          import { readFileSync, writeFileSync } from "node:fs";
+          const { README_PATH, BASE_URL, IMAGE_URL } = process.env;
+          const text = readFileSync(README_PATH);
+          const original = Buffer.from(BASE_URL + ")");
+          const index = text.indexOf(original);
+          if (index >= 0) {
+            writeFileSync(README_PATH, Buffer.concat([
+              text.subarray(0, index),
+              Buffer.from(IMAGE_URL + ")"),
+              text.subarray(index + original.length)
+            ]));
+          }
+          PINBALL_UPDATE_LINK
+              grep -Fq -- "$url" "$readme" || exit 0
+            else
+              printf '\n\n![GitHub Contribution Pinball](%s)\n' "$url" >> "$readme"
+            fi
           else
-            : > "$readme"
+            printf '![GitHub Contribution Pinball](%s)\n' "$url" > "$readme"
           fi
-          printf '![GitHub Contribution Pinball](%s)\n' "$url" >> "$readme"
 
           git read-tree "$parent"
           blob=$(git hash-object -w -- "$readme")
