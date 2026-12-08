@@ -145,6 +145,27 @@ jobs:
           const radius = 4.5;
           const dt = 1 / 120;
           const sampleEvery = 4;
+          const launchX = 722;
+          const launchY = 200;
+          const speedLimit = 225;
+          const guidanceSpeed = 182;
+          const pointsPerBall = 200;
+          const ballLimit = 6;
+
+          const fieldLeft = 22;
+          const fieldRight = 695;
+          const center = (fieldLeft + fieldRight) / 2;
+          const railBase = 154;
+          const pivotY = 193;
+          const gateY = 203;
+          const gateHalf = 14;
+          const pivotOffset = 51;
+          const railSlope = (pivotY - railBase) / (center - pivotOffset - fieldLeft);
+
+          export const field = {
+            left: fieldLeft, right: fieldRight, top: 55, center, railBase, pivotY, gateY, gateHalf,
+            leftPivot: center - pivotOffset, rightPivot: center + pivotOffset
+          };
 
           function reflect(ball, nx, ny) {
             const approach = ball.vx * nx + ball.vy * ny;
@@ -154,10 +175,11 @@ jobs:
             }
           }
 
-          function moveThroughLauncher(ball, age) {
-            const next = ball.launch.findIndex(([time]) => time >= age);
+          function moveThroughLauncher(ball, time) {
+            if (time > ball.readyAt) return false;
+            const age = Math.max(0, time - ball.visibleAt);
+            const next = ball.launch.findIndex(([offset]) => offset >= age);
             if (next < 0) return false;
-
             const [before, x1, y1] = ball.launch[Math.max(0, next - 1)];
             const [after, x2, y2] = ball.launch[next];
             const portion = next === 0 ? 0 : (age - before) / (after - before);
@@ -166,40 +188,116 @@ jobs:
             return true;
           }
 
+          function floorAt(x) {
+            const distanceInward = Math.min(x - field.left, field.right - x);
+            return Math.min(pivotY, railBase + railSlope * distanceInward);
+          }
+
           function moveOnField(ball, time, flips) {
-            ball.vy += 210 * dt;
+            ball.vy += 125 * dt;
             ball.x += ball.vx * dt;
             ball.y += ball.vy * dt;
-            if (ball.x < 22 + radius || ball.x > 695 - radius) {
-              ball.x = Math.min(695 - radius, Math.max(22 + radius, ball.x));
-              ball.vx = ball.x < width / 2 ? Math.abs(ball.vx) : -Math.abs(ball.vx);
+            let bounced = false;
+            if (ball.x < field.left + radius || ball.x > field.right - radius) {
+              ball.x = Math.min(field.right - radius, Math.max(field.left + radius, ball.x));
+              ball.vx = ball.x < center ? Math.abs(ball.vx) : -Math.abs(ball.vx);
+              bounced = true;
             }
-            if (ball.y < 55 + radius) {
-              ball.y = 55 + radius;
+            if (ball.y < field.top + radius) {
+              ball.y = field.top + radius;
               ball.vy = Math.abs(ball.vy);
+              bounced = true;
             }
-
-            const left = ball.x < width / 2;
-            const inFlipperLane = ball.x >= 312 && ball.x <= 438;
-            const slope = left ? 39 / 302 : -39 / 269;
-            const floor = inFlipperLane ? 198 : 154 + slope * (ball.x - (left ? 22 : 695));
+            const left = ball.x < center;
+            const inFlipperLane = Math.abs(ball.x - center) <= pivotOffset;
+            const floor = inFlipperLane ? 198 : floorAt(ball.x);
             if (ball.y + radius >= floor && ball.vy > 0) {
               ball.y = floor - radius;
               if (inFlipperLane) {
-                ball.vx = left ? 155 : -155;
-                ball.vy = -260;
+                ball.vx = left ? 102 : -102;
+                ball.vy = -197;
                 flips.push({ time, side: left ? "left" : "right" });
               } else {
-                const length = Math.hypot(slope, 1);
-                reflect(ball, slope / length, -1 / length);
-                ball.vy = Math.min(ball.vy, -115);
+                const length = Math.hypot(railSlope, 1);
+                reflect(ball, (left ? railSlope : -railSlope) / length, -1 / length);
+                ball.vy = Math.min(ball.vy, -75);
               }
+              bounced = true;
             }
             const speed = Math.hypot(ball.vx, ball.vy);
-            if (speed > 345) {
-              ball.vx *= 345 / speed;
-              ball.vy *= 345 / speed;
+            if (speed > speedLimit) {
+              ball.vx *= speedLimit / speed;
+              ball.vy *= speedLimit / speed;
             }
+            return bounced;
+          }
+
+          function nearestCell(ball, remaining, reserved) {
+            let best;
+            let distance = Infinity;
+            for (const cell of remaining) {
+              if (reserved.has(cell)) continue;
+              const gap = Math.hypot(cell.x + tileSize / 2 - ball.x, cell.y + tileSize / 2 - ball.y);
+              if (gap < distance) {
+                best = cell;
+                distance = gap;
+              }
+            }
+            return best;
+          }
+
+          function moveTowardCell(ball) {
+            const dx = ball.target.x + tileSize / 2 - ball.x;
+            const dy = ball.target.y + tileSize / 2 - ball.y;
+            const distance = Math.hypot(dx, dy) || 1;
+            const speed = Math.min(guidanceSpeed, distance / dt);
+            ball.vx = dx / distance * speed;
+            ball.vy = dy / distance * speed;
+            ball.x += ball.vx * dt;
+            ball.y += ball.vy * dt;
+          }
+
+          function sampledPoint(ball, time) {
+            if (time > (ball.points.at(-1)?.time ?? -1)) ball.points.push({ time, x: ball.x, y: ball.y });
+          }
+
+          function arcTo(ball, time, x, y, speed, lift) {
+            const startX = ball.x;
+            const startY = ball.y;
+            const duration = Math.max(.18, Math.hypot(x - startX, y - startY) / speed);
+            const samples = Math.ceil(duration * 30);
+            const controlY = Math.max(field.top + radius, (startY + y) / 2 - lift);
+            for (let i = 1; i <= samples; i += 1) {
+              const t = i / samples;
+              const rest = 1 - t;
+              ball.x = startX + (x - startX) * t;
+              ball.y = rest * rest * startY + 2 * rest * t * controlY + t * t * y;
+              sampledPoint(ball, time + duration * t);
+            }
+            return time + duration;
+          }
+
+          function drainBall(ball, openAt, index, flips) {
+            let time = openAt;
+            let frame = 0;
+            let bounced;
+            do {
+              frame += 1;
+              time = openAt + frame * dt;
+              bounced = moveOnField(ball, time, flips);
+              if (bounced || frame % sampleEvery === 0) sampledPoint(ball, time);
+            } while (!bounced);
+
+            const side = ball.x < center ? -1 : 1;
+            const topBounce = Math.abs(ball.y - (field.top + radius)) < .01;
+            const bankX = topBounce
+              ? center + side * (115 - (index % 3) * 15)
+              : center + (ball.x - center) * .46;
+            const bankY = topBounce ? floorAt(bankX) - radius : field.top + radius;
+            time = arcTo(ball, time, bankX, bankY, 152, topBounce ? 0 : 20);
+            const drainX = center + ((index % 3) - 1) * 5;
+            time = arcTo(ball, time, drainX, gateY, 156, topBounce ? 62 : 0);
+            ball.hiddenAt = arcTo(ball, time, drainX, 220, 92, 0);
           }
 
           export function createReplay(days) {
@@ -210,37 +308,54 @@ jobs:
               count: day.contributionCount,
               hitAt: null
             }));
+            const remaining = new Set(cells.filter(cell => cell.count > 0));
             const activeColumns = new Map();
-            for (const cell of cells) {
-              if (cell.level < 1) continue;
+            for (const cell of remaining) {
               const column = Math.round((cell.x - firstColumn) / columnPitch);
               const row = Math.round((cell.y - firstRow) / rowPitch);
               if (!activeColumns.has(column)) activeColumns.set(column, []);
               activeColumns.get(column)[row] = cell;
             }
 
-            const firstInEachColumn = [...activeColumns.values()].map(rows => rows.find(Boolean));
-            const target = firstInEachColumn.findLast(cell => cell.level === 4) ?? firstInEachColumn.at(-1);
-            const flight = target
-              ? [[1.52, 690, 54], [1.85 + (690 - target.x) / 370, target.x - 3.2, 55]]
-              : [[1.52, 690, 54], [1.67, 672, 57]];
-            const launch = [[0, 722, 200], [.42, 722, 200], [1.33, 722, 65], ...flight];
-            const bonusLaunch = [[0, 722, 200], [.58, 722, 64], [.76, 694, 53], [.89, 675, 57]];
-            const balls = [{
-              bonus: false, visibleAt: 0, launch, x: 722, y: 200,
-              vx: target ? 0 : -215, vy: target ? 205 : 110, points: []
-            }];
+            const launch = [[0, launchX, launchY], [.38, launchX, launchY], [1.32, launchX, 65], [1.58, 690, 54], [1.76, 660, 61]];
+            const bonusLaunch = [[0, launchX, launchY], [.87, launchX, 65], [1.1, 695, 55], [1.24, 671, 61]];
+            const balls = [];
             const hits = [];
             const flips = [];
-            let end = 14.5;
+            let score = 0;
+            let readyAt = 0;
             let nextBonusAt = 0;
 
-            for (let frame = 0; frame <= Math.ceil(end / dt); frame += 1) {
-              const time = frame * dt;
+            function addBall(visibleAt, bonus) {
+              const path = bonus ? bonusLaunch : launch;
+              const endOfLaunch = visibleAt + path.at(-1)[0];
+              balls.push({
+                bonus, visibleAt, readyAt: endOfLaunch, launch: path, x: launchX, y: launchY,
+                vx: -162 - (balls.length % 3) * 12, vy: 59 + (balls.length % 4) * 19,
+                lastHitAt: endOfLaunch, target: null, points: []
+              });
+              readyAt = Math.max(readyAt, endOfLaunch);
+            }
+
+            addBall(0, false);
+            let frame = 0;
+            let time = 0;
+            while (remaining.size || time < readyAt + .36) {
+              time = frame * dt;
               for (const ball of balls) {
                 if (time < ball.visibleAt) continue;
-                if (!moveThroughLauncher(ball, time - ball.visibleAt)) {
-                  moveOnField(ball, time, flips);
+                if (!moveThroughLauncher(ball, time)) {
+                  if (!remaining.has(ball.target)) ball.target = null;
+                  if (ball.target) {
+                    moveTowardCell(ball);
+                  } else {
+                    const bounced = moveOnField(ball, time, flips);
+                    const waiting = time - ball.lastHitAt;
+                    if (waiting >= 1.35 || (bounced && waiting >= .8)) {
+                      const reserved = new Set(balls.map(other => other.target));
+                      ball.target = nearestCell(ball, remaining, reserved);
+                    }
+                  }
                   const col = Math.round((ball.x - firstColumn - tileSize / 2) / columnPitch);
                   const row = Math.round((ball.y - firstRow - tileSize / 2) / rowPitch);
                   for (let c = col - 1; c <= col + 1; c += 1) {
@@ -248,39 +363,47 @@ jobs:
                     if (!nearby) continue;
                     for (let r = row - 1; r <= row + 1; r += 1) {
                       const cell = nearby[r];
-                      if (!cell || cell.hitAt !== null) continue;
+                      if (!remaining.has(cell)) continue;
                       const dx = ball.x - Math.max(cell.x, Math.min(ball.x, cell.x + tileSize));
                       const dy = ball.y - Math.max(cell.y, Math.min(ball.y, cell.y + tileSize));
                       const distance = Math.hypot(dx, dy);
                       if (distance >= radius) continue;
                       if (distance > 0) reflect(ball, dx / distance, dy / distance);
+                      remaining.delete(cell);
                       cell.hitAt = time;
-                      const bonus = cell.level === 4;
+                      ball.target = null;
+                      ball.lastHitAt = time;
+                      score += cell.count;
+                      const targetBallCount = Math.min(ballLimit, 1 + Math.floor(score / pointsPerBall));
+                      const bonus = targetBallCount > balls.length;
                       hits.push({
                         time, x: cell.x + tileSize / 2, y: cell.y + tileSize / 2, count: cell.count, bonus
                       });
-                      if (bonus) {
-                        const visibleAt = Math.max(time, Math.min(nextBonusAt, time + .35));
-                        nextBonusAt = visibleAt + .22;
-                        end = Math.max(end, visibleAt + 1.35);
-                        balls.push({
-                          bonus: true, visibleAt, launch: bonusLaunch, x: 722, y: 200, points: [],
-                          vx: -200 - (balls.length % 5) * 17, vy: 90 + (balls.length % 6) * 17
-                        });
+                      while (balls.length < targetBallCount) {
+                        const visibleAt = Math.max(time, nextBonusAt);
+                        addBall(visibleAt, true);
+                        nextBonusAt = visibleAt + .34;
                       }
                     }
                   }
                 }
-                if (frame % sampleEvery === 0 || !ball.points.length) {
-                  ball.points.push({ time, x: ball.x, y: ball.y });
-                }
+                if (frame % sampleEvery === 0 || !ball.points.length) sampledPoint(ball, time);
               }
+              frame += 1;
             }
 
-            return { width, height, duration: end + 1.15, tileSize, cells, balls, hits, flips };
+            const openAt = time;
+            for (const [index, ball] of balls.entries()) {
+              sampledPoint(ball, openAt);
+              drainBall(ball, openAt, index, flips);
+            }
+            const duration = Number((Math.max(...balls.map(ball => ball.hiddenAt)) + .85).toFixed(5));
+            return { width, height, duration, tileSize, cells, balls, hits, flips, openAt, pointsPerBall, ballLimit };
           }
           PINBALL_PINBALL_REPLAY
           cat > "$source_dir/render-pinball.mjs" <<'PINBALL_RENDER_PINBALL'
+          import { field } from "./pinball-replay.mjs";
+
           function percent(time, duration) {
             return Number(Math.min(1, Math.max(0, time / duration)).toFixed(6));
           }
@@ -336,14 +459,14 @@ jobs:
           }
 
           function renderBall(ball, duration) {
-            const { points, visibleAt, bonus } = ball;
+            const { points, visibleAt, hiddenAt, bonus } = ball;
             const first = points[0];
             if (!first) return "";
             const positionFrames = simplifyTrajectory(points).map(({ time, x, y }) => [
               time, `${+x.toFixed(2)} ${+y.toFixed(2)}`
             ]);
             return `<g class="ball${bonus ? " bonus-ball" : ""}" visibility="${visibleAt > 0 ? "hidden" : "visible"}">
-            ${visibility(visibleAt, duration, duration)}
+            ${visibility(visibleAt, hiddenAt, duration)}
             <g transform="translate(${first.x} ${first.y})">
               ${animation("transform", positionFrames, duration, { transform: "translate" })}
               <circle class="ball-halo" r="7"/>
@@ -365,13 +488,13 @@ jobs:
           }
 
           const flipperGeometry = {
-            left: { x: 324, end: 361, direction: -1 },
-            right: { x: 426, end: 389, direction: 1 }
+            left: { x: field.leftPivot, end: field.center - field.gateHalf, direction: -1 },
+            right: { x: field.rightPivot, end: field.center + field.gateHalf, direction: 1 }
           };
 
           function renderFlipper(side, flips, duration) {
             const { x, end, direction } = flipperGeometry[side];
-            const y = 193;
+            const y = field.pivotY;
             const frames = [[0, 0]];
             for (const { time } of flips.filter(event => event.side === side).sort((a, b) => a.time - b.time)) {
               while (frames.at(-1)[0] > time) frames.pop();
@@ -387,6 +510,25 @@ jobs:
             </g><g class="still">${geometry}</g>`;
           }
 
+          function renderGate(openAt, duration) {
+            const { center, gateY, gateHalf } = field;
+            const opened = openAt + .38;
+            const leaves = [-1, 1].map(side => {
+              const pivot = center + side * gateHalf;
+              const rotation = animation("transform", [
+                [0, `0 ${pivot} ${gateY}`],
+                [openAt, `0 ${pivot} ${gateY}`],
+                [opened, `${-86 * side} ${pivot} ${gateY}`]
+              ], duration, { transform: "rotate" });
+              const shape = `<path class="gate-leaf" d="M${pivot} ${gateY}H${center + side * 1.5}"/>`;
+              return `<g class="motion">${rotation}${shape}</g><g class="still">${shape}</g>`;
+            });
+            const glow = animation("opacity", [[0, 0], [openAt, 0], [opened, .5]], duration);
+            return `<rect class="gate-pocket" x="${center - gateHalf - 3}" y="${gateY - 2}" width="${2 * gateHalf + 6}" height="19" rx="4"/>
+            <path class="gate-light motion" opacity="0" d="M${center - 9} 218h18">${glow}</path>
+            ${leaves.join("")}`;
+          }
+
           function tally(events, initial = 0) {
             const states = new Map([[0, initial]]);
             let total = initial;
@@ -397,18 +539,18 @@ jobs:
             return [...states];
           }
 
-          function renderCounter(timeline, right, duration) {
+          function renderCounter(timeline, right, duration, { y = 32, textClass = "value", suffix = "" } = {}) {
             const values = timeline.map(([from, value], index) => {
               const to = timeline[index + 1]?.[0] ?? duration;
-              return `<text class="value" x="${right}" y="32" visibility="${from > 0 ? "hidden" : "visible"}">
-                ${visibility(from, to, duration)}${value}
+              return `<text class="${textClass}" x="${right}" y="${y}" visibility="${from > 0 ? "hidden" : "visible"}">
+                ${visibility(from, to, duration)}${value}${suffix}
               </text>`;
             });
             return `<g class="motion">${values.join("")}</g>
-              <text class="value still" x="${right}" y="32">${timeline[0][1]}</text>`;
+              <text class="${textClass} still" x="${right}" y="${y}">${timeline[0][1]}${suffix}</text>`;
           }
 
-          export function renderPinball({ width, height, duration, tileSize, cells, balls, hits, flips }) {
+          export function renderPinball({ width, height, duration, tileSize, cells, balls, hits, flips, openAt, pointsPerBall, ballLimit }) {
             const tiles = cells.map(({ x, y, level }) =>
               `<rect class="tile level-${level}" x="${x}" y="${y}" width="${tileSize}" height="${tileSize}" rx="1.8"/>`
             );
@@ -419,11 +561,12 @@ jobs:
                 </rect>`
               );
             const score = tally(hits.map(hit => [hit.time, hit.count]));
-            const ballsInPlay = tally(balls.map(ball => [ball.visibleAt, 1]));
+            const ballsInPlay = tally(balls.flatMap(ball => [[ball.visibleAt, 1], [ball.hiddenAt, -1]]));
+            const daysCleared = tally(hits.map(hit => [hit.time, 1]));
 
             return `<svg xmlns="http://www.w3.org/2000/svg" width="${width}" height="${height}" viewBox="0 0 ${width} ${height}" role="img" aria-labelledby="pinball-title pinball-description">
             <title id="pinball-title">GitHub contribution pinball</title>
-            <desc id="pinball-description">A pinball game on the GitHub activity calendar. The first hit on a day adds its contributions to the score. The highest activity tier adds a bonus ball.</desc>
+            <desc id="pinball-description">A pinball game on the GitHub activity calendar. Every ${pointsPerBall} points launches one bonus ball, up to ${ballLimit} balls. When all active days are collected, the gate opens and the balls leave the field.</desc>
             <style>
               :root {
                 color-scheme: light dark;
@@ -446,16 +589,20 @@ jobs:
               .heading { fill:var(--ink); font-size:18px; font-weight:650; }
               .label { fill:var(--muted); font-size:12px; }
               .value { fill:var(--ink); font-size:16px; font-weight:650; text-anchor:end; font-variant-numeric:tabular-nums; }
+              .days { text-anchor:end; font-variant-numeric:tabular-nums; }
               .level-0 { fill:var(--c0); }
               .level-1 { fill:var(--c1); }
               .level-2 { fill:var(--c2); }
               .level-3 { fill:var(--c3); }
-              .level-4 { fill:var(--c4); stroke:var(--gold); stroke-width:1.1; }
-              .spent { fill:var(--bed); opacity:.72; }
+              .level-4 { fill:var(--c4); }
+              .spent { fill:var(--bed); opacity:.87; }
               .impact { fill:none; stroke:var(--paddle); stroke-width:1.7; }
               .bonus-impact { stroke:var(--gold); }
               .paddle { fill:none; stroke:var(--paddle); stroke-width:7; stroke-linecap:round; }
               .pin { fill:var(--rail); }
+              .gate-pocket { fill:var(--bed); stroke:var(--line); }
+              .gate-leaf { fill:none; stroke:var(--rail); stroke-width:2.5; stroke-linecap:round; }
+              .gate-light { fill:none; stroke:var(--gold); stroke-width:2; stroke-linecap:round; }
               .ball { --core:var(--ball); }
               .bonus-ball { --core:var(--gold); }
               .ball-halo { fill:var(--core); opacity:.2; }
@@ -475,16 +622,18 @@ jobs:
             ${renderCounter(ballsInPlay, 725, duration)}
             <rect class="bed" x="12" y="43" width="${width - 24}" height="164" rx="13"/>
             <path class="channel" d="M698 69Q722 70 731 84V195Q731 201 724 201H705Q698 201 698 195Z"/>
-            <path class="rail" d="M22 154V72Q22 55 42 55H681Q722 55 722 77V198M695 80V154M22 154L324 193M695 154L426 193"/>
+            <path class="rail" d="M${field.left} ${field.railBase}V72Q${field.left} ${field.top} 42 ${field.top}H681Q722 ${field.top} 722 77V198M${field.right} 80V${field.railBase}M${field.left} ${field.railBase}L${field.leftPivot} ${field.pivotY}M${field.right} ${field.railBase}L${field.rightPivot} ${field.pivotY}"/>
             <path class="rail" opacity=".45" d="M34 151L116 163M681 151L599 162M714 199h16"/>
             <g>${tiles.join("")}</g>
             <g class="motion">${dims.join("")}${hits.map(hit => renderHit(hit, duration)).join("")}</g>
+            ${renderGate(openAt, duration)}
             ${renderFlipper("left", flips, duration)}
             ${renderFlipper("right", flips, duration)}
             <g class="motion">${balls.map(ball => renderBall(ball, duration)).join("")}</g>
             <g class="ball still" transform="translate(722 200)"><circle class="ball-core" r="4.25"/></g>
-            <rect class="tile level-4" x="24" y="215" width="9" height="9" rx="1.8"/>
-            <text class="label" x="41" y="224">Top activity tier adds a ball</text>
+            <text class="label" x="24" y="222">+1 ball per ${pointsPerBall} points</text>
+            <text class="label" x="589" y="222">Days collected</text>
+            ${renderCounter(daysCleared, 725, duration, { y: 222, textClass: "label days", suffix: "/" + hits.length })}
           </svg>\n`;
           }
           PINBALL_RENDER_PINBALL
