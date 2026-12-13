@@ -64,4 +64,7 @@ Hello! I'm a beginner **full-stack developer**. I'm studying at the **Ural Feder
 
 
 
-![GitHub Contribution Pinball](https://raw.githubusercontent.com/0Ivanuel0/0Ivanuel0/pinball-output/contribution-pinball.svg?v=flippers2)
+
+<p align="center">
+  ![GitHub Contribution Pinball](https://raw.githubusercontent.com/0Ivanuel0/0Ivanuel0/pinball-output/contribution-pinball.svg?v=physics)
+</p>
