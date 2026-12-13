@@ -135,264 +135,308 @@ jobs:
           PINBALL_GITHUB_CALENDAR
           cat > "$source_dir/pinball-replay.mjs" <<'PINBALL_PINBALL_REPLAY'
           const levels = ["NONE", "FIRST_QUARTILE", "SECOND_QUARTILE", "THIRD_QUARTILE", "FOURTH_QUARTILE"];
-          const width = 750;
-          const height = 230;
-          const tileSize = 9.5;
-          const columnPitch = 12.25;
-          const rowPitch = 13;
-          const firstColumn = 31;
-          const firstRow = 64;
-          const radius = 4.5;
-          const dt = 1 / 120;
-          const sampleEvery = 4;
-          const launchX = 722;
-          const launchY = 200;
-          const speedLimit = 345;
-          const pointsPerBall = 200;
-          const ballLimit = 6;
-
-          const fieldLeft = 22;
-          const fieldRight = 695;
-          const center = (fieldLeft + fieldRight) / 2;
-          const railBase = 154;
-          const pivotY = 193;
-          const tipY = 201;
-          const gateY = 203;
-          const gateHalf = 14;
-          const pivotOffset = 51;
-          const railSlope = (pivotY - railBase) / (center - pivotOffset - fieldLeft);
-          const paddleSlope = (tipY - pivotY) / (pivotOffset - gateHalf);
-
+          const width = 800, height = 268;
+          const tileSize = 10, corner = 2, pitch = 13, firstRow = 73;
+          const radius = 5, gravity = 210, speedLimit = 345;
+          const dt = 1 / 300, pointsPerBall = 200, ballLimit = 6;
+          const rad = Math.PI / 180;
+          const left = 21, right = 737, top = 54, center = (left + right) / 2;
+          const pivotOffset = 66, pivotY = 210, railBase = 171;
+          const armLength = 60, rubber = 5, bearing = 8, rest = 15, raised = -16, open = 47;
+          const gateY = 250, gateHalf = 20;
+          const shelfY = pivotY + 4, stopY = 229, seam = 8;
+          const launchX = 757, launchY = 208, bend = 26, bendY = 89;
+          const launchSpeed = 245, windUp = .3;
+          const bendAt = windUp + (launchY + 10 - bendY) / launchSpeed;
+          const release = bendAt + Math.PI * bend / (2 * launchSpeed);
           export const field = {
-            left: fieldLeft, right: fieldRight, top: 55, center, railBase, pivotY, tipY, gateY, gateHalf,
-            leftPivot: center - pivotOffset, rightPivot: center + pivotOffset
+            left, right, center, top, radius, pivotY, railBase, armLength, rubber, bearing, rest, gateY, gateHalf,
+            leftPivot: center - pivotOffset, rightPivot: center + pivotOffset,
+            launchX, launchY, windUp, bendAt, bendY, bend, release, shelfY, stopY, seam
           };
 
-          const [leftTip, rightTip] = [center - gateHalf, center + gateHalf];
-          const boardSurfaces = [
-            { ax: fieldLeft, ay: field.top, bx: fieldRight, by: field.top, kind: "top" },
-            { ax: fieldRight, ay: field.top, bx: fieldRight, by: railBase, kind: "side" },
-            { ax: fieldRight, ay: railBase, bx: field.rightPivot, by: pivotY, kind: "bottom" },
-            { ax: field.rightPivot, ay: pivotY, bx: rightTip, by: tipY, kind: "bottom", paddle: "right" },
-            { ax: rightTip, ay: gateY, bx: leftTip, by: gateY, kind: "gate" },
-            { ax: leftTip, ay: tipY, bx: field.leftPivot, by: pivotY, kind: "bottom", paddle: "left" },
-            { ax: field.leftPivot, ay: pivotY, bx: fieldLeft, by: railBase, kind: "bottom" },
-            { ax: fieldLeft, ay: railBase, bx: fieldLeft, by: field.top, kind: "side" }
+          const clamp = (value, low, high) => Math.max(low, Math.min(high, value));
+          const rails = [
+            [left, top, right, top, "top"],
+            [left, top, left, railBase, "side"],
+            [right, top, right, railBase, "side"],
+            [left, railBase, field.leftPivot, pivotY, "ramp"],
+            [right, railBase, field.rightPivot, pivotY, "ramp"]
           ];
 
-          function reflect(ball, nx, ny, surfaceSpeed = 0) {
-            const approach = ball.vx * nx + ball.vy * ny;
-            if (approach >= 0) return false;
-            const impulse = 2 * (surfaceSpeed - approach);
+          // The renderer reads the same piecewise angular motion as the physics solver.
+          // Positive angles point downwards on both sides. A strike can interrupt a return.
+          function makeArm(side, pivot, sign) {
+            return { side, pivot, sign, keys: [[0, rest]], cursor: 0, ready: 0, angle: rest, omega: 0 };
+          }
+
+          function updateArm(arm, time) {
+            const keys = arm.keys;
+            while (keys[arm.cursor + 1]?.[0] <= time) arm.cursor++;
+            const [start, a] = keys[arm.cursor];
+            const next = keys[arm.cursor + 1];
+            const rate = next ? (next[1] - a) / (next[0] - start) : 0;
+            arm.angle = a + rate * (time - start);
+            arm.omega = rate * rad;
+            arm.cos = Math.cos(arm.angle * rad);
+            arm.sin = Math.sin(arm.angle * rad);
+            arm.x = arm.pivot + arm.cos * armLength * arm.sign;
+            arm.y = pivotY + arm.sin * armLength;
+          }
+
+          function drive(arm, time, opening = false, companion = false) {
+            const keys = arm.keys;
+            keys.length = arm.cursor + 1;
+            if (keys.at(-1)[0] < time) keys.push([time, arm.angle]);
+            if (opening) {
+              keys.push([time + .24, open - 2], [time + .31, open]);
+            } else {
+              const target = companion ? -5 : raised;
+              const peak = time + .14;
+              keys.push([time + .08, target + (arm.angle - target) * .2], [peak, target], [peak + .04, target],
+                [peak + .22, rest - 3], [peak + .27, rest]);
+              arm.ready = peak + .115;
+            }
+            updateArm(arm, time);
+          }
+
+          function launch(ball, time) {
+            const t = time - ball.visibleAt;
+            if (t <= windUp) {
+              ball.y = launchY + 10 * t / windUp;
+            } else if (t <= bendAt) {
+              ball.y = launchY + 10 - launchSpeed * (t - windUp);
+            } else {
+              const angle = Math.min(Math.PI / 2, (t - bendAt) * launchSpeed / bend);
+              ball.x = launchX - bend + bend * Math.cos(angle);
+              ball.y = bendY - bend * Math.sin(angle);
+            }
+          }
+
+          // Contact normal at the nearest point of a finite segment, including its round ends.
+          function touch(ball, ax, ay, bx, by, thickness = 0) {
+            const sx = bx - ax, sy = by - ay;
+            const u = clamp(((ball.x - ax) * sx + (ball.y - ay) * sy) / (sx * sx + sy * sy || 1), 0, 1);
+            const dx = ball.x - (ax + u * sx), dy = ball.y - (ay + u * sy);
+            const r = radius + thickness;
+            if (dx * dx + dy * dy >= r * r) return;
+            const distance = Math.hypot(dx, dy);
+            const nx = distance ? dx / distance : 0, ny = distance ? dy / distance : -1;
+            ball.x += nx * (r - distance);
+            ball.y += ny * (r - distance);
+            return { nx, ny, u };
+          }
+
+          function bounce(ball, { nx, ny }, surface = 0, elasticity = 1) {
+            const relative = ball.vx * nx + ball.vy * ny - surface;
+            if (relative >= 0) return false;
+            const impulse = -(1 + elasticity) * relative;
             ball.vx += impulse * nx;
             ball.vy += impulse * ny;
             return true;
           }
 
-          function moveThroughLauncher(ball, time) {
-            if (time > ball.readyAt) return false;
-            const age = Math.max(0, time - ball.visibleAt);
-            const next = ball.launch.findIndex(([offset]) => offset >= age);
-            if (next < 0) return false;
-            const [before, x1, y1] = ball.launch[Math.max(0, next - 1)];
-            const [after, x2, y2] = ball.launch[next];
-            const portion = next === 0 ? 0 : (age - before) / (after - before);
-            ball.x = x1 + (x2 - x1) * portion;
-            ball.y = y1 + (y2 - y1) * portion;
-            return true;
-          }
-
-          function floorAt(x) {
-            const offset = Math.abs(x - center);
-            if (offset >= pivotOffset) return railBase + railSlope * (center - field.left - offset);
-            if (offset >= gateHalf) return pivotY + paddleSlope * (pivotOffset - offset);
-            return gateY;
-          }
-
-          function moveOnField(ball, time, flips, gateOpen = false) {
-            ball.vy += 210 * dt;
-            ball.x += ball.vx * dt;
-            ball.y += ball.vy * dt;
-            let contact = null;
-            for (const { ax, ay, bx, by, kind, paddle } of boardSurfaces) {
-              if (kind === "gate" && gateOpen) continue;
-              const sx = bx - ax;
-              const sy = by - ay;
-              const projection = ((ball.x - ax) * sx + (ball.y - ay) * sy) / (sx * sx + sy * sy);
-              const closest = Math.min(1, Math.max(0, projection));
-              const dx = ball.x - (ax + closest * sx);
-              const dy = ball.y - (ay + closest * sy);
-              const distance = Math.hypot(dx, dy);
-              if (distance >= radius) continue;
-              const length = Math.hypot(sx, sy);
-              const nx = distance > 0 ? dx / distance : -sy / length;
-              const ny = distance > 0 ? dy / distance : sx / length;
-              ball.x += nx * (radius - distance);
-              ball.y += ny * (radius - distance);
-              const drive = paddle ? 45 + 30 * Math.sin(time * 3.1 + (paddle === "right" ? 1.8 : 0)) : 0;
-              if (reflect(ball, nx, ny, drive)) {
-                contact = kind;
-                if (paddle) flips.push({ time, side: paddle });
-              }
-            }
-            if (gateOpen && ball.y >= gateY && Math.abs(ball.x - center) < gateHalf) return "exit";
+          function limit(ball) {
             const speed = Math.hypot(ball.vx, ball.vy);
             if (speed > speedLimit) {
               ball.vx *= speedLimit / speed;
               ball.vy *= speedLimit / speed;
             }
+          }
+
+          function kick(ball, arm, time, flips, opening, other, balls) {
+            const hit = touch(ball, arm.pivot, pivotY, arm.pivot, pivotY, bearing)
+              ?? touch(ball, arm.pivot, pivotY, arm.x, arm.y, rubber);
+            if (!hit) return false;
+            const { nx, ny, u } = hit;
+            const approach = ball.vx * nx + ball.vy * ny;
+            const trigger = !opening && time >= arm.ready && ny < -.1 && approach < 0;
+            if (trigger) {
+              drive(arm, time);
+              // If a second ball can reach the gap during this stroke, lift the
+              // opposite flipper partway too. Only the two solid tips stop a ball.
+              const reach = .41 * speedLimit + 28;
+              if (time >= other.ready && balls.some(b => b !== ball && time >= b.readyAt &&
+                  Math.hypot(b.x - center, b.y - pivotY) < reach)) drive(other, time, false, true);
+            }
+            // Velocity of the actual contact point: omega cross (point - pivot).
+            const normalSpeed = arm.omega * u * armLength * (-arm.sign * arm.sin * nx + arm.cos * ny);
+            const reflected = bounce(ball, hit, Math.max(0, normalSpeed), .94);
+            if (trigger) {
+              limit(ball);
+              flips.push({ time, side: arm.side, x: ball.x - nx * radius, y: ball.y - ny * radius,
+                speed: Math.hypot(ball.vx, ball.vy), approach, normalSpeed });
+            }
+            return reflected;
+          }
+
+          function boardContact(ball, time, arms, flips, opening, balls) {
+            let contact;
+            for (const [ax, ay, bx, by, kind] of rails) {
+              const hit = touch(ball, ax, ay, bx, by, 1);
+              if (hit && bounce(ball, hit)) contact = kind;
+            }
+            if (ball.y > pivotY - armLength && Math.abs(ball.x - center) < pivotOffset + 16) {
+              for (let i = 0; i < 2; i++) {
+                if (kick(ball, arms[i], time, flips, opening, arms[1-i], balls)) contact = "arm";
+              }
+              // At seams a correction against one part can overlap its neighbour.
+              // Resolve the remaining penetration without adding a second kick.
+              for (let pass = 0; pass < 4; pass++) {
+                let overlap = false;
+                for (const arm of arms) {
+                  if (touch(ball, arm.pivot, pivotY, arm.pivot, pivotY, bearing)) overlap = true;
+                  if (touch(ball, arm.pivot, pivotY, arm.x, arm.y, rubber)) overlap = true;
+                }
+                if (!overlap) break;
+              }
+            }
+            limit(ball);
             return contact;
           }
 
-          function sampledPoint(ball, time) {
+          function collideBalls(a, b) {
+            const dx = a.x - b.x, dy = a.y - b.y;
+            if (dx * dx + dy * dy >= 4 * radius * radius) return;
+            const d = Math.hypot(dx, dy) || .001;
+            const nx = dx / d, ny = dy / d;
+            const overlap = radius - d / 2;
+            a.x += nx * overlap;
+            a.y += ny * overlap;
+            b.x -= nx * overlap;
+            b.y -= ny * overlap;
+            const incoming = (a.vx - b.vx) * nx + (a.vy - b.vy) * ny;
+            if (incoming < 0) {
+              a.vx -= incoming * nx;
+              a.vy -= incoming * ny;
+              b.vx += incoming * nx;
+              b.vy += incoming * ny;
+              limit(a);
+              limit(b);
+            }
+            a.contact = b.contact = true;
+            a.separated = b.separated = true;
+          }
+
+          function sample(ball, time) {
             if (time > (ball.points.at(-1)?.time ?? -1)) ball.points.push({ time, x: ball.x, y: ball.y });
           }
 
-          function arcTo(ball, time, x, y, speed, lift) {
-            const startX = ball.x;
-            const startY = ball.y;
-            const duration = Math.max(.18, Math.hypot(x - startX, y - startY) / speed);
-            const samples = Math.ceil(duration * 30);
-            const controlY = Math.max(field.top + radius, (startY + y) / 2 - lift);
-            for (let i = 1; i <= samples; i += 1) {
-              const t = i / samples;
-              const rest = 1 - t;
-              ball.x = startX + (x - startX) * t;
-              ball.y = rest * rest * startY + 2 * rest * t * controlY + t * t * y;
-              sampledPoint(ball, time + duration * t);
-            }
-            return time + duration;
-          }
-
-          function drainBall(ball, openAt, index, flips) {
-            let time = openAt;
-            let frame = 0;
-            let contact;
-            do {
-              frame += 1;
-              time = openAt + frame * dt;
-              contact = moveOnField(ball, time, flips, true);
-              if (contact || frame % sampleEvery === 0) sampledPoint(ball, time);
-            } while (!contact);
-
-            if (contact === "exit") {
-              ball.hiddenAt = arcTo(ball, time, ball.x, 220, 180, 0);
-              return;
-            }
-            const side = ball.x < center ? -1 : 1;
-            const topBounce = contact === "top";
-            const bankX = topBounce
-              ? center + side * (115 - (index % 3) * 15)
-              : center + (ball.x - center) * .46;
-            const bankY = topBounce ? floorAt(bankX) - radius : field.top + radius;
-            time = arcTo(ball, time, bankX, bankY, 218, topBounce ? 0 : 20);
-            const drainX = center + ((index % 3) - 1) * 5;
-            time = arcTo(ball, time, drainX, gateY, 226, topBounce ? 62 : 0);
-            ball.hiddenAt = arcTo(ball, time, drainX, 220, 180, 0);
+          // After the last tile only. Redirect at real contacts, then let gravity carry
+          // the ball to a cushion or out through the two lowered flippers.
+          function guideExit(ball, contact, index) {
+            const direct = contact === "top";
+            const x = direct ? center + (index % 3 - 1) * 3 : center + (ball.x - center) * .19;
+            const y = direct ? gateY : top + radius + 1;
+            const flight = direct ? .79 : Math.max(.69, Math.abs(x - ball.x) / 250);
+            ball.vx = (x - ball.x) / flight;
+            ball.vy = (y - ball.y) / flight - gravity * flight / 2;
+            limit(ball);
           }
 
           export function createReplay(days) {
+            const columns = Math.max(53, ...days.map(day => day.week + 1));
+            const firstColumn = center - ((columns - 1) * pitch + tileSize) / 2;
             const cells = days.map(day => ({
-              x: firstColumn + day.week * columnPitch,
-              y: firstRow + day.weekday * rowPitch,
-              level: levels.indexOf(day.contributionLevel),
-              count: day.contributionCount,
-              hitAt: null
+              x: firstColumn + day.week * pitch, y: firstRow + day.weekday * pitch,
+              level: levels.indexOf(day.contributionLevel), count: day.contributionCount, hitAt: null
             }));
-            const remaining = new Set(cells.filter(cell => cell.count > 0));
-            const activeColumns = new Map();
-            for (const cell of remaining) {
-              const column = Math.round((cell.x - firstColumn) / columnPitch);
-              const row = Math.round((cell.y - firstRow) / rowPitch);
-              if (!activeColumns.has(column)) activeColumns.set(column, []);
-              activeColumns.get(column)[row] = cell;
-            }
-
-            const launch = [[0, launchX, launchY], [.42, launchX, launchY], [1.33, launchX, 65], [1.52, 701, 49], [1.67, 673, 59]];
-            const bonusLaunch = [[0, launchX, launchY], [.58, launchX, 65], [.76, 701, 49], [.91, 674, 59]];
-            const balls = [];
-            const hits = [];
-            const flips = [];
-            let score = 0;
-            let readyAt = 0;
-            let nextBonusAt = 0;
-
-            function addBall(visibleAt, bonus) {
-              const path = bonus ? bonusLaunch : launch;
-              const endOfLaunch = visibleAt + path.at(-1)[0];
-              balls.push({
-                bonus, visibleAt, readyAt: endOfLaunch, launch: path, x: launchX, y: launchY,
-                vx: -200 - (balls.length % 5) * 17, vy: 90 + (balls.length % 6) * 17,
-                points: []
-              });
-              readyAt = Math.max(readyAt, endOfLaunch);
-            }
-
-            addBall(0, false);
-            let frame = 0;
-            let time = 0;
-            while (remaining.size || time < readyAt + .36) {
-              time = frame * dt;
-              for (const ball of balls) {
-                if (time < ball.visibleAt) continue;
-                let contact = false;
-                if (!moveThroughLauncher(ball, time)) {
-                  contact = Boolean(moveOnField(ball, time, flips));
-                  const col = Math.round((ball.x - firstColumn - tileSize / 2) / columnPitch);
-                  const row = Math.round((ball.y - firstRow - tileSize / 2) / rowPitch);
-                  for (let c = col - 1; c <= col + 1; c += 1) {
-                    const nearby = activeColumns.get(c);
-                    if (!nearby) continue;
-                    for (let r = row - 1; r <= row + 1; r += 1) {
-                      const cell = nearby[r];
-                      if (!remaining.has(cell)) continue;
-                      const dx = ball.x - Math.max(cell.x, Math.min(ball.x, cell.x + tileSize));
-                      const dy = ball.y - Math.max(cell.y, Math.min(ball.y, cell.y + tileSize));
-                      const distance = Math.hypot(dx, dy);
-                      if (distance >= radius) continue;
-                      if (distance > 0) {
-                        const nx = dx / distance;
-                        const ny = dy / distance;
-                        ball.x += nx * (radius - distance);
-                        ball.y += ny * (radius - distance);
-                        reflect(ball, nx, ny);
-                      }
-                      contact = true;
-                      remaining.delete(cell);
-                      cell.hitAt = time;
-                      score += cell.count;
-                      const targetBallCount = Math.min(ballLimit, 1 + Math.floor(score / pointsPerBall));
-                      const bonus = targetBallCount > balls.length;
-                      hits.push({
-                        time, x: cell.x + tileSize / 2, y: cell.y + tileSize / 2, count: cell.count, bonus
-                      });
-                      while (balls.length < targetBallCount) {
-                        const visibleAt = Math.max(time, nextBonusAt);
-                        addBall(visibleAt, true);
-                        nextBonusAt = visibleAt + .34;
-                      }
-                    }
-                  }
-                }
-                if (contact || frame % sampleEvery === 0 || !ball.points.length) sampledPoint(ball, time);
+            const grid = Array.from({ length: columns }, () => []);
+            let remaining = 0;
+            days.forEach(({ week, weekday }, i) => {
+              if (cells[i].count > 0) {
+                grid[week][weekday] = cells[i];
+                remaining++;
               }
-              frame += 1;
+            });
+            const arms = [makeArm("left", field.leftPivot, 1), makeArm("right", field.rightPivot, -1)];
+            const balls = [], hits = [], flips = [];
+            let score = 0, openAt = null;
+            function addBall(time) {
+              const visibleAt = Math.max(time, balls.at(-1)?.readyAt ?? 0);
+              balls.push({ x: launchX, y: launchY, vx: -launchSpeed, vy: 0, visibleAt,
+                bonus: balls.length > 0, readyAt: visibleAt + release, points: [] });
             }
 
-            const openAt = time;
-            for (const [index, ball] of balls.entries()) {
-              sampledPoint(ball, openAt);
-              drainBall(ball, openAt, index, flips);
+            function collect(ball, time) {
+              const col = Math.round((ball.x - firstColumn - tileSize / 2) / pitch);
+              const row = Math.round((ball.y - firstRow - tileSize / 2) / pitch);
+              for (let c = col - 1; c <= col + 1; c++) {
+                const nearby = grid[c];
+                if (!nearby) continue;
+                for (let r = row - 1; r <= row + 1; r++) {
+                  const cell = nearby[r];
+                  if (!cell) continue;
+                  // A rounded tile is a smaller rectangle swept by a disk of radius corner.
+                  const x = clamp(ball.x, cell.x + corner, cell.x + tileSize - corner);
+                  const y = clamp(ball.y, cell.y + corner, cell.y + tileSize - corner);
+                  const hit = touch(ball, x, y, x, y, corner);
+                  if (!hit) continue;
+                  bounce(ball, hit);
+                  ball.contact = true;
+                  nearby[r] = null;
+                  remaining--;
+                  cell.hitAt = time;
+                  score += cell.count;
+                  const earned = Math.min(ballLimit, 1 + Math.floor(score / pointsPerBall));
+                  hits.push({ time, x: cell.x + tileSize / 2, y: cell.y + tileSize / 2,
+                    count: cell.count, bonus: earned > balls.length });
+                  while (balls.length < earned) addBall(time);
+                }
+              }
             }
-            const duration = Number((Math.max(...balls.map(ball => ball.hiddenAt)) + .85).toFixed(5));
-            return { width, height, duration, tileSize, cells, balls, hits, flips, openAt, pointsPerBall, ballLimit };
+
+            addBall(0);
+            for (let frame = 0; ; frame++) {
+              const time = frame * dt;
+              if (time > 1800 || (openAt !== null && time - openAt > 10)) throw Error("Pinball replay did not finish safely.");
+              for (const arm of arms) updateArm(arm, time);
+              for (const [index, ball] of balls.entries()) {
+                if (time < ball.visibleAt || ball.hiddenAt) continue;
+                ball.contact = false;
+                if (time < ball.readyAt) {
+                  launch(ball, time);
+                  continue;
+                }
+                ball.x += ball.vx * dt;
+                ball.y += (ball.vy + .5 * gravity * dt) * dt;
+                ball.vy += gravity * dt;
+                const contact = boardContact(ball, time, arms, flips, openAt !== null, balls);
+                ball.contact = Boolean(contact);
+                if (openAt !== null) {
+                  if (contact) guideExit(ball, contact, index);
+                  if (ball.y >= 260) ball.hiddenAt = time;
+                } else {
+                  for (let i = 0; i < index; i++) collideBalls(ball, balls[i]);
+                  if (remaining && ball.y < firstRow + pitch * 7 + radius) collect(ball, time);
+                }
+              }
+              for (const ball of balls) {
+                if (ball.separated) {
+                  boardContact(ball, time, arms, flips, false, balls);
+                  ball.separated = false;
+                }
+              }
+              if (!remaining && openAt === null && time > balls.at(-1).readyAt + .18) {
+                openAt = time;
+                for (const arm of arms) drive(arm, time, true);
+              }
+              for (const ball of balls) {
+                if (time < ball.visibleAt || time > ball.hiddenAt) continue;
+                if (ball.contact || frame % 10 === 0 || !ball.points.length ||
+                    time === openAt || time === ball.hiddenAt) sample(ball, time);
+              }
+              if (balls.every(ball => ball.hiddenAt)) break;
+            }
+            const duration = Number((Math.max(...balls.map(ball => ball.hiddenAt)) + 1.25).toFixed(5));
+            return { width, height, duration, tileSize, cells, balls, hits, arms, flips, openAt, pointsPerBall, ballLimit };
           }
           PINBALL_PINBALL_REPLAY
           cat > "$source_dir/render-pinball.mjs" <<'PINBALL_RENDER_PINBALL'
           import { field } from "./pinball-replay.mjs";
 
           function percent(time, duration) {
-            return Number(Math.min(1, Math.max(0, time / duration)).toFixed(6));
+            return Number(Math.min(1, Math.max(0, time / duration)).toFixed(7));
           }
 
           function animation(attribute, frames, duration, { discrete = false, transform } = {}) {
@@ -424,7 +468,7 @@ jobs:
               const [start, end] = spans.pop();
               const a = points[start];
               const b = points[end];
-              let largestError = .5 ** 2;
+              let largestError = .27 ** 2;
               let split = -1;
               for (let i = start + 1; i < end; i += 1) {
                 const point = points[i];
@@ -445,74 +489,99 @@ jobs:
             return points.filter((_, index) => keep[index]);
           }
 
+
+          const n = v => +v.toFixed(2);
+          const { center, left, right, pivotY, armLength, rubber, rest, railBase, launchX, launchY } = field;
+
           function renderBall(ball, duration) {
             const { points, visibleAt, hiddenAt, bonus } = ball;
-            const first = points[0];
-            if (!first) return "";
-            const positionFrames = simplifyTrajectory(points).map(({ time, x, y }) => [
-              time, `${+x.toFixed(2)} ${+y.toFixed(2)}`
-            ]);
-            return `<g class="ball${bonus ? " bonus-ball" : ""}" visibility="${visibleAt > 0 ? "hidden" : "visible"}">
-            ${visibility(visibleAt, hiddenAt, duration)}
-            <g transform="translate(${first.x} ${first.y})">
-              ${animation("transform", positionFrames, duration, { transform: "translate" })}
-              <circle class="ball-halo" r="7"/>
-              <circle class="ball-core" r="4.25"/>
-            </g>
-          </g>`;
-          }
-
-          function renderHit(hit, duration) {
-            if (hit.time >= duration) return "";
-            const fade = Math.min(hit.time + .42, duration);
-            const radius = animation("r", [[0, 5], [hit.time, 5], [fade, 16]], duration);
-            const opacity = animation("opacity", [[0, .94], [hit.time, .94], [fade, 0]], duration);
-            return `<g visibility="${hit.time > 0 ? "hidden" : "visible"}">${visibility(hit.time, fade, duration)}
-              <circle class="impact${hit.bonus ? " bonus-impact" : ""}" cx="${hit.x}" cy="${hit.y}" r="5">
-                ${radius}${opacity}
-              </circle>
+            const path = simplifyTrajectory(points).map(p => [p.time, `${n(p.x)} ${n(p.y)}`]);
+            return `<g class="ball${bonus ? " bonus-ball" : ""}" visibility="${bonus ? "hidden" : "visible"}">
+              ${visibility(visibleAt, hiddenAt, duration)}
+              <g transform="translate(${path[0][1]})">
+                ${animation("transform", path, duration, { transform: "translate" })}
+                <circle r="8" fill="${bonus ? "var(--gold)" : "var(--ink)"}" opacity=".14"/>
+                <use href="#${bonus ? "brass" : "steel"}"/>
+              </g>
             </g>`;
           }
 
-          const flipperGeometry = {
-            left: { x: field.leftPivot, end: field.center - field.gateHalf },
-            right: { x: field.rightPivot, end: field.center + field.gateHalf }
-          };
+          function renderHit({ time, x, y, bonus }, duration) {
+            const end = time + (bonus ? .51 : .34);
+            const flash = animation("opacity", [[0, 0], [time, 1], [end, 0]], duration);
+            const pulse = animation("transform", [[0, .6], [time, .6], [end, bonus ? 2 : 1.35]], duration, { transform: "scale" });
+            return `<g transform="translate(${x} ${y})" visibility="hidden" color="var(--${bonus ? "gold" : "accent"})">
+              ${visibility(time, end, duration)}${flash}
+              <g>${pulse}<circle r="8" fill="none" stroke="currentColor" stroke-width="1.25"/>
+              <path d="M0 -11v-2 M0 11v2 M-11 0h-2 M11 0h2" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/></g>
+            </g>`;
+          }
 
-          function renderFlipper(side, flips, duration) {
-            const { x, end } = flipperGeometry[side];
-            const y = field.pivotY;
-            const frames = [[0, 0]];
-            for (const { time } of flips.filter(event => event.side === side).sort((a, b) => a.time - b.time)) {
-              while (frames.at(-1)[0] > time) frames.pop();
-              frames.push([time, 1], [time + .21, 0]);
+          function renderFlipper(arm, flips, duration) {
+            const { side, pivot, sign, keys } = arm;
+            const pulses = [[0, 0]];
+            for (const flip of flips.filter(f => f.side === side)) {
+              const t = flip.time;
+              while (pulses.at(-1)[0] > t) pulses.pop();
+              pulses.push([t, 0], [t + .025, 1], [t + .115, .95], [t + .26, 0]);
             }
-            const shape = `M${x} ${y}L${end} ${field.tipY}`;
-            const geometry = `<path class="paddle" d="${shape}"/>
-              <circle class="pin" cx="${x}" cy="${y}" r="3.1"/>`;
-            if (frames.length === 1) return geometry;
-            const opacity = animation("opacity", frames, duration, { discrete: true });
-            return `${geometry}
-              <path class="paddle-flash motion" d="${shape}" opacity="0">${opacity}</path>`;
+            const light = animation("opacity", pulses, duration);
+            const swing = animation("transform", keys.map(([time, angle]) => [time, n(angle)]), duration, { transform: "rotate" });
+            const hub = field.bearing;
+            const outline = `M0 -${hub}C5 -${hub} 6 -${rubber} 14 -${rubber}H${armLength}a${rubber} ${rubber} 0 0 1 0 ${rubber * 2}H14C6 ${rubber} 5 ${hub} 0 ${hub}a${hub} ${hub} 0 0 1 0 -${hub * 2}Z`;
+            const blade = `<path d="${outline}" fill="var(--accent)"/>`;
+            return `<g transform="translate(${pivot} ${pivotY}) scale(${sign} 1)">
+              <g class="motion" transform="rotate(${rest})">${swing}${blade}
+                <path d="${outline}" fill="var(--active-arm)" opacity="0">${light}</path>
+              </g>
+              <g class="still" transform="rotate(${rest})">${blade}</g>
+              <circle r="3" fill="var(--bed)"/>
+            </g>`;
           }
 
           function renderGate(openAt, duration) {
-            const { center, gateY, gateHalf } = field;
-            const opened = openAt + .38;
-            const leaves = [-1, 1].map(side => {
-              const pivot = center + side * gateHalf;
-              const rotation = animation("transform", [
-                [0, `0 ${pivot} ${gateY}`],
-                [openAt, `0 ${pivot} ${gateY}`],
-                [opened, `${-86 * side} ${pivot} ${gateY}`]
-              ], duration, { transform: "rotate" });
-              const shape = `<path class="gate-leaf" d="M${pivot} ${gateY}H${center + side * 1.5}"/>`;
-              return `<g class="motion">${rotation}${shape}</g><g class="still">${shape}</g>`;
-            });
-            const glow = animation("opacity", [[0, 0], [openAt, 0], [opened, .5]], duration);
-            return `<rect class="gate-pocket" x="${center - gateHalf - 3}" y="${gateY - 2}" width="${2 * gateHalf + 6}" height="19" rx="4"/>
-            <path class="gate-light motion" opacity="0" d="M${center - 9} 218h18">${glow}</path>
-            ${leaves.join("")}`;
+            const opened = [[0, 0], [openAt, 0], [openAt + .3, 1]];
+            return `<g class="motion" opacity="0" transform="translate(${center} ${field.stopY})">
+                ${animation("opacity", opened, duration)}
+                <path d="M-8 1l8 6 8-6M-8 10l8 6 8-6" fill="none" stroke="var(--accent)" stroke-width="2.5" stroke-linejoin="round" stroke-linecap="round"/>
+            </g>`;
+          }
+
+          function renderLauncher(balls, duration) {
+            const { windUp, release } = field;
+            const frames = [[0, 0]];
+            const door = [[0, 0]];
+            const signals = [[], [], []];
+            for (const { visibleAt: start } of balls) {
+              const fire = start + windUp;
+              frames.push([start, 0], [fire, 10], [fire + .065, -5], [fire + .16, 1], [fire + .24, 0]);
+              door.push([start + release - .21, 0], [start + release - .12, 72], [start + release, 72], [start + release + .07, 0]);
+              signals.forEach((list, i) => {
+                const t = fire + .09 + i * .12;
+                list.push([t - .1, 0], [t, 1], [t + .25, 0]);
+              });
+            }
+            const spring = y => `M0 247L-6 ${n(243 + .13 * y)}L6 ${n(239 + .25 * y)}L-6 ${n(235 + .38 * y)}L6 ${n(231 + .5 * y)}L-6 ${n(227 + .63 * y)}L6 ${n(223 + .75 * y)}L-6 ${n(219 + .88 * y)}L0 ${215 + y}`;
+            const arrows = signals.map((frames, i) => `<g transform="translate(0 ${166 - 27 * i})">
+              <path d="M-6 3l6-6 6 6" stroke="var(--rail)" opacity=".66"/>
+              <path d="M-6 3l6-6 6 6" class="motion" stroke="var(--strike)" opacity="0">${animation("opacity", frames, duration)}</path>
+            </g>`).join("");
+            return `<g fill="none" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M731 54C751 54 773 69 773 89V242Q773 253 762 253H752Q741 253 741 242V184" stroke="var(--rail)" stroke-width="2"/>
+              <path d="M737 77Q741 79 741 89V184" stroke="var(--rail)" stroke-width="2"/>
+              <path d="M737 56V76" stroke="var(--rail)" stroke-width="2" stroke-dasharray="3 3" class="motion">
+                ${animation("transform", door.map(([t, a]) => [t, `${a} 737 56`]), duration, { transform:"rotate" })}
+              </path>
+              <path d="M737 56V76" stroke="var(--rail)" stroke-width="2" stroke-dasharray="3 3" class="still"/>
+              <g transform="translate(${launchX} 0)" stroke-width="2">
+                ${arrows}
+                <path class="motion" d="${spring(0)}" stroke="var(--rail)">${animation("d", frames.map(([t, y]) => [t, spring(y)]), duration)}</path>
+                <path class="still" d="${spring(0)}" stroke="var(--rail)"/>
+                <path d="M-8 215H8" class="motion" stroke="var(--accent)" stroke-width="4">${animation("transform", frames.map(([t, y]) => [t, `0 ${y}`]), duration, { transform: "translate" })}</path>
+                <path d="M-8 215H8" class="still" stroke="var(--accent)" stroke-width="4"/>
+                <path d="M-8 247H8" stroke="var(--rail)" stroke-width="3"/>
+              </g>
+            </g>`;
           }
 
           function tally(events, initial = 0) {
@@ -559,112 +628,136 @@ jobs:
             return { score, gains };
           }
 
-          function renderCounter(timeline, right, duration, { y = 32, textClass = "value", suffix = "" } = {}) {
+
+          function renderCounter(timeline, x, y, duration, name, still = "", suffix = "") {
             const values = timeline.map(([from, value, highlighted], index) => {
               if (value === "") return "";
               const to = timeline[index + 1]?.[0] ?? duration;
-              return `<text class="${textClass}${highlighted ? " score-gold" : ""}" x="${right}" y="${y}" visibility="${from > 0 ? "hidden" : "visible"}">
-                ${visibility(from, to, duration)}${value}${suffix}
-              </text>`;
+              return `<text x="${x}" y="${y}" class="${name}${highlighted ? " score-gold" : ""}" visibility="${from > 0 ? "hidden" : "visible"}">${visibility(from, to, duration)}${value}${suffix}</text>`;
             });
-            return `<g class="motion">${values.join("")}</g>
-              <text class="${textClass} still" x="${right}" y="${y}">${timeline[0][1]}${suffix}</text>`;
+            return `<g class="motion">${values.join("")}</g><text class="${name} still" x="${x}" y="${y}">${still}${suffix}</text>`;
           }
 
-          export function renderPinball({ width, height, duration, tileSize, cells, balls, hits, flips, openAt, pointsPerBall, ballLimit }) {
-            const tiles = cells.map(({ x, y, level }) =>
-              `<rect class="tile level-${level}" x="${x}" y="${y}" width="${tileSize}" height="${tileSize}" rx="1.8"/>`
-            );
-            const dims = cells.filter(cell => cell.hitAt != null && cell.hitAt < duration)
-              .map(({ x, y, hitAt }) =>
-                `<rect class="spent" x="${x}" y="${y}" width="${tileSize}" height="${tileSize}" rx="1.8" visibility="${hitAt > 0 ? "hidden" : "visible"}">
-                  ${visibility(hitAt, duration, duration)}
-                </rect>`
-              );
+          function progress(hits, duration, openAt) {
+            const count = tally(hits.map(hit => [hit.time, 1]));
+            const bar = count.map(([t, total]) => [t, n(180 * total / (hits.length || 1))]);
+            const check = hits.length ? `<path class="motion" visibility="hidden" d="M229 225l4 4 8-9" fill="none" stroke="var(--accent)" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round">${visibility(openAt, duration, duration)}</path>` : "";
+            return `<g class="progress">
+              <text class="caption motion" x="22" y="229">Days cleared</text>
+              <text class="caption still" x="22" y="229">Active days</text>
+              ${renderCounter(count, 202, 229, duration, "days", hits.length, "/" + hits.length)}
+              <rect x="22" y="240" width="180" height="5" rx="2.5" fill="var(--track)"/>
+              <rect class="motion" x="22" y="240" width="0" height="5" rx="2.5" fill="var(--accent)">${animation("width", bar, duration, {discrete:true})}</rect>
+              ${check}
+            </g>`;
+          }
+
+          function renderTable() {
+            const ramps = [1, -1].map(side => `<g transform="translate(${center} 0) scale(${side} 1)">
+              <path d="M-358 171L-66 210L-77 217L-346 181Q-358 179 -358 171" fill="var(--inset)"/>
+              <path d="M-358 171L-66 210" class="rail"/>
+              <g transform="translate(-116 207.5) rotate(7.6)" stroke="var(--accent)" stroke-width="2" stroke-linecap="round">
+                <path d="M-28 2l4-4" opacity=".3"/><path d="M-19 2l4-4" opacity=".55"/><path d="M-10 2l4-4" opacity=".92"/>
+              </g>
+            </g>`).join("");
+            return `<path fill="var(--bed)" d="M21 63Q21 54 30 54H731C751 54 773 69 773 89V242Q773 253 762 253H752Q741 253 741 242V89Q741 79 737 77V171L445 210L379 229L313 210L21 171Z"/>
+            <path fill="var(--inset)" opacity=".55" d="M737 55Q773 61 773 89V242Q773 253 762 253H752Q741 253 741 242V89Q741 79 737 77Z"/>
+            <path class="rail" d="M${left} ${railBase}V63Q${left} 54 30 54H731M${right} 77V${railBase}"/>
+            ${ramps}`;
+          }
+
+          export function renderPinball({ width, height, duration, tileSize, cells, balls, hits, arms, flips, openAt }) {
+            const tiles = cells.map(({ x, y, level, hitAt }) => {
+              const box = `x="${x}" y="${y}" width="${tileSize}" height="${tileSize}" rx="2"`;
+              if (hitAt == null) return `<rect fill="var(--c${level})" ${box}/>`;
+              // Swap the whole tile so the old colour can't bleed through the rounded corners.
+              return `<rect class="unspent" fill="var(--c${level})" ${box}>${visibility(0, hitAt, duration)}</rect>
+                <rect class="spent motion" ${box} visibility="hidden">${visibility(hitAt, duration, duration)}</rect>`;
+            });
             const { score, gains } = scoreReadouts(hits);
             const ballsInPlay = tally(balls.flatMap(ball => [[ball.visibleAt, 1], [ball.hiddenAt, -1]]));
-            const daysCleared = tally(hits.map(hit => [hit.time, 1]));
-
+            const total = score.at(-1)[1];
+            const legend = Array.from({length: 5}, (_, i) =>
+              `<rect x="${598 + i * 15}" y="226" width="11" height="11" rx="2" fill="var(--c${i})"/>`).join("");
             return `<svg xmlns="http://www.w3.org/2000/svg" width="${width}" height="${height}" viewBox="0 0 ${width} ${height}" preserveAspectRatio="xMidYMid meet" role="img" aria-labelledby="pinball-title pinball-description">
-            <title id="pinball-title">GitHub contribution pinball</title>
-            <desc id="pinball-description">A pinball game on the GitHub activity calendar. Every ${pointsPerBall} points launches one bonus ball, up to ${ballLimit} balls. When all active days are collected, the gate opens and the balls leave the field.</desc>
+            <title id="pinball-title">Contribution pinball</title>
+            <desc id="pinball-description">${total} contributions on ${hits.length} active days. Two flippers return the balls until every active day has been hit. The flippers then open to let the balls out.</desc>
             <style>
               :root {
-                color-scheme: light dark;
-                overflow:hidden;
-                --panel:#fff; --bed:#f6f8fa; --channel:#eaf1ed; --line:#d0d7de; --rail:#98a3ae;
-                --ink:#1f2328; --muted:#59636e; --paddle:#1f883d; --gold:#885f00; --ball:#24292f;
+                color-scheme:light dark; overflow:hidden;
+                --panel:#fff; --bed:#f6f8fa; --inset:#e6ebf0; --line:#d1d9e0; --rail:#8795a3;
+                --ink:#1f2328; --muted:#59636e; --track:#e8ecf0; --accent:#1a7f37; --strike:#218f43;
+                --spent:#b6cebf; --active-arm:#36ab55; --gold:#936400; --shadow:#394451;
                 --c0:#eaeef2; --c1:#aceebb; --c2:#4ac26b; --c3:#2da44e; --c4:#116329;
               }
-              @media (prefers-color-scheme: dark) {
+              @media (prefers-color-scheme:dark) {
                 :root {
-                  --panel:#0d1117; --bed:#151b23; --channel:#1b2b25; --line:#30363d; --rail:#64717e;
-                  --ink:#f0f6fc; --muted:#99a5b3; --paddle:#42c86c; --gold:#f2cc60; --ball:#f0f6fc;
+                  --panel:#0d1117; --bed:#151b23; --inset:#212830; --line:#30363d; --rail:#627080;
+                  --ink:#f0f6fc; --muted:#a3aeba; --track:#252c35; --accent:#3fce65; --strike:#56e887;
+                  --spent:#122624; --active-arm:#91efaa; --gold:#f2cc60; --shadow:#010409;
                   --c0:#222a33; --c1:#0e4429; --c2:#006d32; --c3:#26a641; --c4:#39d353;
                 }
               }
-              text { font-family:system-ui,-apple-system,sans-serif; }
-              .panel { fill:var(--panel); stroke:var(--line); }
-              .bed { fill:var(--bed); stroke:var(--line); }
-              .rail { fill:none; stroke:var(--rail); stroke-width:1.35; stroke-linecap:round; stroke-linejoin:round; }
-              .channel { fill:var(--channel); }
-              .heading { fill:var(--ink); font-size:18px; font-weight:650; }
-              .label { fill:var(--muted); font-size:12px; }
-              .value { fill:var(--ink); font-size:16px; font-weight:650; text-anchor:end; font-variant-numeric:tabular-nums; }
-              .gain { fill:var(--ink); font-size:12px; text-anchor:end; font-variant-numeric:tabular-nums; }
+              text { font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",system-ui,sans-serif; fill:var(--ink); font-variant-numeric:tabular-nums; }
+              .heading { font-size:18px; font-weight:600; letter-spacing:-.3px; }
+              .caption { font-size:14px; fill:var(--muted); }
+              .value,.days { text-anchor:end; font-size:18px; font-weight:600; }
+              .days { font-size:14px; }
+              .gain { fill:var(--accent); font-weight:600; font-size:14px; }
               .score-gold { fill:var(--gold); }
-              .days { text-anchor:end; font-variant-numeric:tabular-nums; }
-              .level-0 { fill:var(--c0); }
-              .level-1 { fill:var(--c1); }
-              .level-2 { fill:var(--c2); }
-              .level-3 { fill:var(--c3); }
-              .level-4 { fill:var(--c4); }
-              .spent { fill:var(--bed); opacity:.72; }
-              .impact { fill:none; stroke:var(--paddle); stroke-width:1.7; }
-              .bonus-impact { stroke:var(--gold); }
-              .paddle { fill:none; stroke:var(--paddle); stroke-width:7; stroke-linecap:round; }
-              .paddle-flash { fill:none; stroke:var(--ink); stroke-width:3; stroke-linecap:round; }
-              .pin { fill:var(--rail); }
-              .gate-pocket { fill:var(--bed); stroke:var(--line); }
-              .gate-leaf { fill:none; stroke:var(--rail); stroke-width:2.5; stroke-linecap:round; }
-              .gate-light { fill:none; stroke:var(--gold); stroke-width:2; stroke-linecap:round; }
-              .ball { --core:var(--ball); }
-              .bonus-ball { --core:var(--gold); }
-              .ball-halo { fill:var(--core); opacity:.2; }
-              .ball-core { fill:var(--core); stroke:var(--bed); stroke-width:.9; }
+              .rail { fill:none; stroke:var(--rail); stroke-width:2; stroke-linecap:round; stroke-linejoin:round; }
+              .spent { fill:var(--spent); }
               .still { display:none; }
-              @media (prefers-reduced-motion: reduce) {
+              @media(max-width:540px) {
+                .heading { font-size:24px; }
+                .caption,.days,.gain { font-size:18px; }
+                .value { font-size:24px; }
+                .score-label { transform:translateX(-27px); }
+                .balls-label { transform:translateX(-9px); }
+                .legend { transform:translateX(-8px); }
+              }
+              @media(prefers-reduced-motion:reduce) {
                 .motion { display:none; }
                 .still { display:inline; }
+                .unspent { visibility:visible !important; }
               }
             </style>
             <defs>
-              <clipPath id="pinball-field-clip" clipPathUnits="userSpaceOnUse">
-                <rect x="12" y="43" width="${width - 24}" height="164" rx="13"/>
-                <rect x="${field.center - field.gateHalf - 3}" y="202" width="${2 * field.gateHalf + 6}" height="20" rx="4"/>
-              </clipPath>
+              <radialGradient id="silver" cx=".35" cy=".26" r=".81">
+                <stop stop-color="#fff"/><stop offset=".39" stop-color="#f0f6fc"/><stop offset=".82" stop-color="#a8bacd"/><stop offset="1" stop-color="#e7edf4"/>
+              </radialGradient>
+              <radialGradient id="gold" cx=".32" cy=".23" r=".86">
+                <stop stop-color="#fff8d6"/><stop offset=".46" stop-color="#ffdf72"/><stop offset=".84" stop-color="#d99417"/><stop offset="1" stop-color="#f5c955"/>
+              </radialGradient>
+              <circle id="steel" r="5" fill="url(#silver)" stroke="var(--shadow)" stroke-width="1"/>
+              <circle id="brass" r="5" fill="url(#gold)" stroke="var(--shadow)" stroke-width="1"/>
+              <clipPath id="pinball-field"><rect x="13" y="46" width="767" height="211" rx="8"/></clipPath>
             </defs>
-            <rect class="panel" x=".5" y=".5" width="${width - 1}" height="${height - 1}" rx="16"/>
-            <text class="heading" x="24" y="32">Contribution pinball</text>
-            <text class="label" x="456" y="31">Score</text>
-            ${renderCounter(score, 553, duration)}
-            ${renderCounter(gains, 605, duration, { textClass: "gain" })}
-            <path class="rail" d="M639 18V35" opacity=".39"/>
-            <text class="label" x="657" y="31">Balls</text>
-            ${renderCounter(ballsInPlay, 725, duration)}
-            <rect class="bed" x="12" y="43" width="${width - 24}" height="164" rx="13"/>
-            <path class="channel" d="M698 69Q722 70 731 84V195Q731 201 724 201H705Q698 201 698 195Z"/>
-            <path class="rail" d="M${field.left} ${field.railBase}V${field.top}H${field.right}V${field.railBase}M681 55Q700 39 714 53Q722 63 722 77V198M${field.left} ${field.railBase}L${field.leftPivot} ${field.pivotY}M${field.right} ${field.railBase}L${field.rightPivot} ${field.pivotY}"/>
-            <path class="rail" opacity=".45" d="M34 151L116 163M681 151L599 162M714 199h16"/>
+            <rect x=".5" y=".5" width="799" height="267" rx="10" fill="var(--panel)" stroke="var(--line)"/>
+            <g transform="translate(33 27)" stroke-linecap="round">
+              <path d="M-11 5l8 4M11 5L3 9" stroke="var(--accent)" stroke-width="4"/>
+              <circle cx="0" cy="-2" r="4" fill="var(--ink)"/>
+              <path d="M5-7l3-3M-3-8l2-2" stroke="var(--muted)" stroke-width="1.6"/>
+            </g>
+            <text class="heading" x="58" y="34">Contribution pinball</text>
+            <text class="caption score-label" x="${Math.min(498, 542 - String(total).length * 13)}" y="33">Score</text>
+            ${renderCounter(score, 586, 34, duration, "value", total)}
+            ${renderCounter(gains, 598, 33, duration, "gain")}
+            <path stroke="var(--line)" d="M679 18v19"/>
+            <text class="caption balls-label" x="711" y="33">Balls</text>
+            ${renderCounter(ballsInPlay, 775, 34, duration, "value", balls.length)}
+            ${renderTable()}
+            ${renderLauncher(balls, duration)}
             <g>${tiles.join("")}</g>
-            <g class="motion" clip-path="url(#pinball-field-clip)">${dims.join("")}${hits.map(hit => renderHit(hit, duration)).join("")}</g>
+            <g class="motion" clip-path="url(#pinball-field)">${hits.map(hit => renderHit(hit, duration)).join("")}</g>
             ${renderGate(openAt, duration)}
-            ${renderFlipper("left", flips, duration)}
-            ${renderFlipper("right", flips, duration)}
-            <g class="motion" clip-path="url(#pinball-field-clip)">${balls.map(ball => renderBall(ball, duration)).join("")}</g>
-            <g class="ball still" transform="translate(722 200)"><circle class="ball-core" r="4.25"/></g>
-            <text class="label" x="589" y="222">Days collected</text>
-            ${renderCounter(daysCleared, 725, duration, { y: 222, textClass: "label days", suffix: "/" + hits.length })}
+            ${arms.map(arm => renderFlipper(arm, flips, duration)).join("")}
+            <g class="motion" clip-path="url(#pinball-field)">${balls.map(ball => renderBall(ball, duration)).join("")}</g>
+            <use class="still" href="#steel" x="${launchX}" y="${launchY}"/>
+            ${progress(hits, duration, openAt)}
+            <g class="legend">
+              <text class="caption" text-anchor="end" x="589" y="236">Less</text>${legend}<text class="caption" x="678" y="236">More</text>
+            </g>
           </svg>\n`;
           }
           PINBALL_RENDER_PINBALL
@@ -718,7 +811,7 @@ jobs:
           git fetch --no-tags --depth=1 origin "refs/heads/$DEFAULT_BRANCH"
           parent=$(git rev-parse FETCH_HEAD)
           base_url="https://raw.githubusercontent.com/$GITHUB_REPOSITORY/pinball-output/contribution-pinball.svg"
-          url="$base_url?v=physics"
+          url="$base_url?v=flippers2"
           draft_dir=$(mktemp -d)
           readme="$draft_dir/README.md"
           export GIT_INDEX_FILE="$draft_dir/index"
@@ -733,7 +826,7 @@ jobs:
               exit 1
             fi
             git show "$parent:README.md" > "$readme"
-            if grep -Fq -- "$url" "$readme"; then
+            if grep -Fq -- "]($url)" "$readme"; then
               exit 0
             fi
             if grep -Fq -- "$base_url" "$readme"; then
@@ -741,17 +834,19 @@ jobs:
           import { readFileSync, writeFileSync } from "node:fs";
           const { README_PATH, BASE_URL, IMAGE_URL } = process.env;
           const text = readFileSync(README_PATH);
-          const original = Buffer.from(BASE_URL + ")");
-          const index = text.indexOf(original);
-          if (index >= 0) {
+          const original = [BASE_URL + "?v=flippers", BASE_URL + "?v=physics", BASE_URL]
+            .map(url => Buffer.from("](" + url + ")"))
+            .find(link => text.includes(link));
+          if (original) {
+            const index = text.indexOf(original);
             writeFileSync(README_PATH, Buffer.concat([
               text.subarray(0, index),
-              Buffer.from(IMAGE_URL + ")"),
+              Buffer.from("](" + IMAGE_URL + ")"),
               text.subarray(index + original.length)
             ]));
           }
           PINBALL_UPDATE_LINK
-              grep -Fq -- "$url" "$readme" || exit 0
+              grep -Fq -- "]($url)" "$readme" || exit 0
             else
               printf '\n\n![GitHub Contribution Pinball](%s)\n' "$url" >> "$readme"
             fi
