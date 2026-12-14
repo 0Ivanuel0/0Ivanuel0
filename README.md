@@ -6,7 +6,7 @@
 var developer = new 
 {
     name = "Ivan",
-    age = "18",
+    age = 18,
     focus = "Backend", 
     stack = new[] { "C#", "JavaScript", "HTML", "CSS", "Python", "Git" },
     passion = "Improvement Skills"
@@ -22,48 +22,21 @@ var developer = new
 ### 👨‍💻 About Me
 Hello! I'm a beginner **full-stack developer**. I'm studying at the **Ural Federal University** in the **Applied Computer Science** program.
 
-<details>
-<summary><b>🇷🇺</b></summary>
-  
-### 👨‍💻 Обо мне
-Првиет! Я Начинающий **full-stack разразботчик**. Мое обучение проходит в **Уральском Федеральном Университете** по программе **Прикладная Информатика**.
-</details> 
-
 <hr style="height: 3px; border: none; background: linear-gradient(90deg, #f5f, #36BCF7);">
 
 ### 🛠️ Technology stack
 <div style="display: flex; flex-wrap: wrap; gap: 10px;">
-<p align="left">
+<p align="center">
   <a href="https://skillicons.dev">
-    <img src="https://skillicons.dev/icons?i=cs,dotnet,py,html,css,js,ts,react,git,postgres&theme=dark" />
+    <img src="https://skillicons.dev/icons?i=cs,dotnet,unity,docker,postgres,py,react,git&theme=dark" />
   </a>
 </p>
 </div>
-
-### 🎯 What's Next 
-<div style="display: flex; flex-wrap: wrap; gap: 10px;">
-<p align="left">
-  <a href="https://skillicons.dev">
-    <img src="https://skillicons.dev/icons?i=docker,java,linux,&theme=dark" />
-  </a>
-</p>
-</div>
-    </td>
     <td valign="top" width="50%">
-      
-<img src="https://stats-bx55.vercel.app/api?username=0Ivanuel0&show_icons=true&theme=tokyonight&hide_border=true&count_private=true&custom_title=0Ivanuel0's+Stats" width="100%" />
 <img src="https://stats-bx55.vercel.app/api/top-langs/?username=0Ivanuel0&layout=compact&theme=tokyonight&hide_border=true" width="100%" />
     </tr>
   </table>
 </div>
-
-
-
-
-
-
-
-
 
 <p align="center">
   <img
